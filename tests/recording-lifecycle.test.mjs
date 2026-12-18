@@ -3,7 +3,7 @@
 // their file-management shell commands against temporary runtime directories.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, statSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, statSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,15 +12,22 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../Whisperer.qml', import.meta.url), 'utf8');
 const settings = readFileSync(new URL('../WhispererSettings.qml', import.meta.url), 'utf8');
+const Parakeet = vm.createContext();
+vm.runInContext(readFileSync(new URL('../scripts/parakeet.js', import.meta.url), 'utf8'), Parakeet);
 function harness() {
     const pending = [], detached = [];
     const context = vm.createContext({
         console, sessionDir: '', startGeneration: 0, shuttingDown: false,
         instanceId: 'test', backend: 'whisper.cpp', whisperBin: '/missing/bin',
         modelPath: '/model.bin', fwModelsDir: '/models', ctModel: 'base.en',
+        Parakeet,
+        parakeetModelDir: '/parakeet-models/parakeet-tdt-0.6b-v3',
+        parakeetServerUrl: 'ws://127.0.0.1:6006',
+        parakeetClientScript: '/plugin/scripts/sherpa-ws-client.py',
+        recordingPath: '/runtime/recording.wav',
         serverUrl: 'http://127.0.0.1:8910', activeAiKey: 'test-key',
         aiSession: false, sttState: 'idle', overlayActive: false,
-        history: [], copyText: false, typeText: false,
+        history: [], snippets: [], copyText: false, typeText: false,
         errorResetTimer: { stop() {}, restart() {} }, doneLingerTimer: { restart() {} },
         playCue() {}, checkPreflight() {}, pushHistory() {},
         recorder: { running: false, signal() {} }, transcriber: { running: false }, restoreMedia() {},
@@ -30,7 +37,10 @@ function harness() {
     context.root = context;
     for (const name of ['levelMonitorCommand', 'cleanupSession', 'removeSessionDirectory', 'checkRecordingReady',
         'startRecording', 'cancelRecording', 'finishCancel', 'deliver', 'noSpeech',
-        'fail', 'enterAiError', 'cancelAiError', 'fallbackToLocal', 'checkPreflight', 'fasterWhisperCommand', 'duckMedia', 'restoreMedia', 'ensureAecModule']) {
+        'fail', 'enterAiError', 'cancelAiError', 'fallbackToLocal', 'checkPreflight', 'fasterWhisperCommand',
+        'startLocalTranscription', 'finishLocalTranscription', 'handleTranscript', 'matchSnippet', 'normalizePhrase',
+        'hasSpeechChars', 'isSpeechChar', 'parakeetCommand', 'parakeetServerCommand', 'parseLocalOutput',
+        'duckMedia', 'restoreMedia', 'ensureAecModule']) {
         const match = source.match(new RegExp(`^    function ${name}\\([^]*?^    }`, 'm'));
         assert.ok(match, `missing QML function ${name}`);
         vm.runInContext(match[0], context);
@@ -181,6 +191,129 @@ test('recorder creates mode-0600 audio even with a permissive parent umask', () 
         assert.equal(result.status, 0, result.stderr);
         assert.equal(statSync(c.recordingPath).mode & 0o777, 0o600);
     } finally { rmSync(runtime, { recursive: true, force: true }); }
+});
+
+test('switching backends in flight does not change transcript parsing or failure reporting', () => {
+    for (const [launched, next, out, expected] of [
+        ['parakeet', 'whisper.cpp', 'log line\n{"text":"Hello there."}\n', 'Hello there.'],
+        ['parakeet-server', 'whisper.cpp', '{"text":"Hello there."}', 'Hello there.'],
+        ['whisper.cpp', 'parakeet', '{"text":"literal"}', '{"text":"literal"}'],
+    ]) {
+        const { context: c } = harness();
+        c.backend = launched;
+        c.startLocalTranscription();
+        c.backend = next;
+        c.finishLocalTranscription(c.transcriber.launchedBackend, 0, out, '');
+        assert.equal(c.doneText, expected);
+        c.finishLocalTranscription(c.transcriber.launchedBackend, 1, '', 'details\nconnection lost\n');
+        assert.equal(c.doneText, `${launched} failed (code 1): connection lost`);
+    }
+});
+
+test('Parakeet rejects diagnostics and malformed responses without delivering them', () => {
+    for (const backend of ['parakeet', 'parakeet-server']) {
+        for (const out of ['not JSON', '{"error":"failed"}', '{"text":42}']) {
+            const { context: c } = harness();
+            let deliveries = 0;
+            c.pushHistory = () => { deliveries++; };
+            c.finishLocalTranscription(backend, 0, out, '');
+            assert.equal(c.sttState, 'error');
+            assert.equal(c.doneText, `${backend} returned an invalid transcript`);
+            assert.equal(deliveries, 0);
+        }
+        const { context: c } = harness();
+        c.finishLocalTranscription(backend, 0, '{"text":""}', '');
+        assert.equal(c.doneText, 'No speech detected');
+    }
+});
+
+test('parakeet CLI command passes model files, threads, and safe hotwords file', () => {
+    const runtime = mkdtempSync(join(tmpdir(), "whisperer-pk-cli 'quoted-"));
+    try {
+        const modelDir = '/model dir';
+        writeFileSync(join(runtime, 'sherpa-onnx-offline'), `#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+hot = next(a for a in args if a.startswith('--hotwords-file='))
+path = hot.split('=', 1)[1]
+with open(path) as f:
+    content = f.read()
+print(json.dumps({"text": content.strip().replace("\\n", "|") + " @ " + str(len(args))}))
+`, { mode: 0o755 });
+        const { context: c } = harness();
+        const words = ["Quark", "a 'b; $(touch pwned)"];
+        Object.assign(c, {
+            backend: 'parakeet', sessionDir: runtime, parakeetModelDir: modelDir,
+            recordingPath: join(runtime, 'recording.wav'), transcribeThreads: 8,
+            vocabWords: () => words,
+        });
+        const result = run(c.parakeetCommand(), { PATH: `${runtime}:${process.env.PATH}` });
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), '{"text": "Quark|a \'b; $(touch pwned) @ 13"}');
+        assert.equal(existsSync(join(runtime, 'pwned')), false);
+        const cmd = c.parakeetCommand();
+        // No custom words: no hotwords file, no shell wrapper, just the CLI.
+        c.vocabWords = () => [];
+        const plain = c.parakeetCommand();
+        assert.equal(plain[0], 'sherpa-onnx-offline');
+        assert.ok(plain.includes('--encoder=' + modelDir + '/encoder.int8.onnx'));
+        assert.ok(plain.includes('--num-threads=8'));
+        assert.equal(plain.at(-1), join(runtime, 'recording.wav'));
+        assert.equal(cmd[0], 'sh');
+    } finally { rmSync(runtime, { recursive: true, force: true }); }
+});
+
+test('parakeet-server command invokes the bundled client with URL and WAV', () => {
+    const { context: c } = harness();
+    c.recordingPath = '/runtime/rec.wav';
+    assert.deepEqual(Array.from(c.parakeetServerCommand()), [
+        'python3', '/plugin/scripts/sherpa-ws-client.py', 'ws://127.0.0.1:6006', '/runtime/rec.wav',
+    ]);
+});
+
+test('Parakeet CLI preflight and recording both require bpe.vocab', () => {
+    const runtime = mkdtempSync(join(tmpdir(), "whisperer-pk-ready 'quoted-"));
+    try {
+        const { context: c, pending } = harness();
+        c.detectBackends = () => {};
+        c.backend = 'parakeet';
+        c.parakeetModelDir = join(runtime, 'model');
+        mkdirSync(c.parakeetModelDir);
+        writeFileSync(join(runtime, 'sherpa-onnx-offline'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+        for (const file of ['encoder.int8.onnx', 'decoder.int8.onnx', 'joiner.int8.onnx', 'tokens.txt'])
+            writeFileSync(join(c.parakeetModelDir, file), 'fixture');
+
+        c.checkPreflight();
+        const preflight = pending.find(p => p.id.startsWith('whisperer.preflight.pkmodel.'));
+        c.checkRecordingReady(ready => { c.ready = ready; });
+        const recording = pending.at(-1);
+        const env = { PATH: `${runtime}:${process.env.PATH}` };
+        for (const present of [false, true]) {
+            if (present)
+                writeFileSync(join(c.parakeetModelDir, 'bpe.vocab'), 'fixture');
+            for (const probe of [preflight, recording]) {
+                const { stdout, status } = run(probe.command, env);
+                probe.callback(stdout, status);
+            }
+            assert.equal(c.parakeetModelReady, present);
+            assert.equal(c.ready, present);
+        }
+    } finally { rmSync(runtime, { recursive: true, force: true }); }
+});
+
+test('Parakeet server readiness probes the configured WebSocket endpoint', () => {
+    const { context: c, pending } = harness();
+    c.backend = 'parakeet-server';
+    c.parakeetServerUrl = 'ws://127.0.0.1:6007';
+    c.checkRecordingReady(ok => { c.ready = ok; });
+    const { command, callback } = pending.shift();
+    assert.deepEqual(Array.from(command), [
+        'python3', '/plugin/scripts/sherpa-ws-client.py', '--probe', 'ws://127.0.0.1:6007',
+    ]);
+    callback('', 1);
+    assert.equal(c.ready, false);
+    callback('', 0);
+    assert.equal(c.ready, true);
 });
 
 test('faster-whisper output stays inside the take and is removed after reading', () => {

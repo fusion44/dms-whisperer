@@ -6,6 +6,7 @@ import qs.Common
 import qs.DCommon.Widgets
 import qs.Services
 import qs.Modules.Plugins
+import "scripts/parakeet.js" as Parakeet
 
 PluginComponent {
     id: root
@@ -42,10 +43,11 @@ PluginComponent {
     property bool aiSession: false
 
     // Settings (persisted via PluginService)
-    // Local transcription backend: "whisper.cpp" (bundled model files) or
-    // "faster-whisper" (whisper-ctranslate2 CLI). Only backends actually
-    // installed are offered in settings; this may still hold an uninstalled
-    // value if the tool was removed after selection.
+    // Local transcription backend: "whisper.cpp", "faster-whisper",
+    // "whisper-server", "parakeet" (sherpa-onnx CLI), or "parakeet-server"
+    // (sherpa-onnx offline WebSocket server). Only backends actually installed
+    // are offered in settings; this may still hold an uninstalled value if the
+    // tool was removed after selection.
     property string backend: "whisper.cpp"
     property string whisperBin: home + "/.local/bin/whisper-cli"
     property string modelPath: home + "/.local/share/whisperer/models/ggml-base.en.bin"
@@ -66,6 +68,15 @@ PluginComponent {
     // settings model manager (POST /load), and each request carries only the
     // per-utterance options (language, translate, prompt).
     property string serverUrl: "http://127.0.0.1:8910"
+    // NVIDIA Parakeet TDT 0.6B via sherpa-onnx ("parakeet" CLI) or a running
+    // sherpa-onnx offline WebSocket server ("parakeet-server"). The model is
+    // managed/downloaded in settings under parakeetModelsDir/<parakeetModel>.
+    property string parakeetModel: "parakeet-tdt-0.6b-v3"
+    readonly property string parakeetModelsDir: home + "/.local/share/whisperer/parakeet"
+    readonly property string parakeetModelDir: parakeetModelsDir + "/" + parakeetModel
+    property string parakeetServerUrl: "ws://127.0.0.1:6006"
+    readonly property string parakeetClientScript: decodeURIComponent(
+        Qt.resolvedUrl("scripts/sherpa-ws-client.py").toString().replace(/^file:\/\//, ""))
     property string language: "en"
     property bool translateToEnglish: false
     property bool typeText: true
@@ -121,11 +132,14 @@ PluginComponent {
     readonly property string activeAiModelShort: activeAiModel.split("/").pop()
 
     // Name shown in the "Transcribing (…)" status. faster-whisper is driven by
-    // ctModel; whisper.cpp and whisper-server both derive it from modelPath
-    // (selecting a model in settings hot-swaps the server to that file).
+    // ctModel; Parakeet by parakeetModel; whisper.cpp and whisper-server both
+    // derive it from modelPath (selecting a model in settings hot-swaps the
+    // server to that file).
     readonly property string modelName: backend === "faster-whisper"
         ? ctModel
-        : modelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
+        : (backend === "parakeet" || backend === "parakeet-server")
+          ? parakeetModel
+          : modelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
 
     // Whisper pre-flight: a local transcription needs both the whisper-cli
     // binary (executable) and the model file (readable). These are probed on
@@ -141,6 +155,11 @@ PluginComponent {
     // on first use — so both must be present before recording is allowed.
     property bool fasterWhisperReady: false
     property bool fwModelReady: false
+    // Parakeet CLI needs sherpa-onnx-offline on PATH plus the downloaded model
+    // files; parakeet-server only needs the WebSocket server reachable.
+    property bool parakeetBinReady: false
+    property bool parakeetModelReady: false
+    property bool parakeetServerReady: false
     // whisper-server answered its /health probe. Unlike the CLI backends this
     // can flip while the widget is idle (the server can be stopped/started any
     // time), so it's re-probed by every checkPreflight() pass.
@@ -153,6 +172,8 @@ PluginComponent {
         if (whisperBinReady) list.push("whisper.cpp")
         if (fasterWhisperReady) list.push("faster-whisper")
         if (whisperServerReady) list.push("whisper-server")
+        if (parakeetBinReady) list.push("parakeet")
+        if (parakeetServerReady) list.push("parakeet-server")
         return list
     }
 
@@ -163,6 +184,10 @@ PluginComponent {
         if (backend === "whisper-server")
             // the server bundles its own model; reachable == ready
             return whisperServerReady
+        if (backend === "parakeet")
+            return parakeetBinReady && parakeetModelReady
+        if (backend === "parakeet-server")
+            return parakeetServerReady
         // whisper.cpp needs both the binary and the model file
         return whisperBinReady && modelFileReady
     }
@@ -178,6 +203,15 @@ PluginComponent {
                 : "faster-whisper model not downloaded — download \"" + ctModel + "\" in settings"
         if (backend === "whisper-server")
             return "whisper-server not reachable at " + serverUrl + " — start it (see README)"
+        if (backend === "parakeet") {
+            if (!parakeetBinReady && !parakeetModelReady)
+                return "sherpa-onnx-offline and Parakeet model not found — see settings"
+            if (!parakeetBinReady)
+                return "sherpa-onnx-offline not found on PATH — install sherpa-onnx (see README)"
+            return "Parakeet model not downloaded — download \"" + parakeetModel + "\" in settings"
+        }
+        if (backend === "parakeet-server")
+            return "parakeet-server not reachable at " + parakeetServerUrl + " — start it (see README)"
         if (!whisperBinReady && !modelFileReady)
             return "whisper-cli and model not found — check paths in settings"
         if (!whisperBinReady)
@@ -206,6 +240,10 @@ PluginComponent {
         Proc.runCommand("whisperer.preflight.fwmodel." + instanceId,
                         ["test", "-f", fwModelsDir + "/" + ctModel + "/model.bin"],
                         (out, code) => root.fwModelReady = (code === 0))
+        Proc.runCommand("whisperer.preflight.pkmodel." + instanceId,
+                        ["sh", "-c", Parakeet.modelCheck + 'valid_model "$1"',
+                         "whisperer", parakeetModelDir],
+                        (out, code) => root.parakeetModelReady = (code === 0))
         // /health answers 200 only once the server's model is loaded (503 while
         // loading), so -f covers both "not running" and "not ready yet".
         if (backend === "whisper-server") {
@@ -214,18 +252,26 @@ PluginComponent {
                              serverUrl + "/health"],
                             (out, code) => root.whisperServerReady = (code === 0))
         }
+        if (backend === "parakeet-server") {
+            Proc.runCommand("whisperer.preflight.parakeetserver." + instanceId,
+                            ["python3", parakeetClientScript, "--probe", parakeetServerUrl],
+                            (out, code) => root.parakeetServerReady = (code === 0))
+        }
         detectBackends()
     }
 
-    // Probe faster-whisper on PATH so the settings picker can offer it only when
-    // installed. whisper.cpp is covered separately by checkPreflight /
+    // Probe the CLI backends on PATH so the settings picker can offer them only
+    // when installed. whisper.cpp is covered separately by checkPreflight /
     // detectWhisperBin (it also needs a model file, not just a binary).
     function detectBackends() {
         Proc.runCommand("whisperer.detectBackends." + instanceId,
                         ["sh", "-c",
-                         "command -v whisper-ctranslate2 >/dev/null 2>&1 && echo fw"],
+                         "command -v whisper-ctranslate2 >/dev/null 2>&1 && echo fw; " +
+                         "command -v sherpa-onnx-offline >/dev/null 2>&1 && echo pk"],
                         (out, code) => {
-                            root.fasterWhisperReady = (out || "").indexOf("fw") !== -1
+                            const seen = (out || "").split("\n").map(l => l.trim())
+                            root.fasterWhisperReady = seen.indexOf("fw") !== -1
+                            root.parakeetBinReady = seen.indexOf("pk") !== -1
                         })
     }
 
@@ -296,6 +342,8 @@ PluginComponent {
         transcribeThreads = PluginService.loadPluginData(whispererId, "transcribeThreads", 4)
         ctModel = PluginService.loadPluginData(whispererId, "ctModel", "base.en")
         serverUrl = PluginService.loadPluginData(whispererId, "serverUrl", "http://127.0.0.1:8910")
+        parakeetModel = PluginService.loadPluginData(whispererId, "parakeetModel", "parakeet-tdt-0.6b-v3")
+        parakeetServerUrl = PluginService.loadPluginData(whispererId, "parakeetServerUrl", "ws://127.0.0.1:6006")
         language = PluginService.loadPluginData(whispererId, "language", "en")
         translateToEnglish = PluginService.loadPluginData(whispererId, "translateToEnglish", false)
         typeText = PluginService.loadPluginData(whispererId, "typeText", true)
@@ -571,6 +619,12 @@ PluginComponent {
             command = ["sh", "-c",
                        'command -v whisper-ctranslate2 >/dev/null && test -r "$1/model.bin"',
                        "whisperer", fwModelsDir + "/" + ctModel]
+        } else if (selectedBackend === "parakeet") {
+            command = ["sh", "-c", Parakeet.modelCheck +
+                       'command -v sherpa-onnx-offline >/dev/null && valid_model "$1"',
+                       "whisperer", parakeetModelDir]
+        } else if (selectedBackend === "parakeet-server") {
+            command = ["python3", parakeetClientScript, "--probe", parakeetServerUrl]
         } else {
             command = ["sh", "-c",
                        'test -r "$2" || exit 1; if test -x "$1"; then printf "%s\\n" "$1"; ' +
@@ -858,7 +912,7 @@ PluginComponent {
             if (!root || root.shuttingDown || generation !== root.startGeneration || root.sttState !== "transcribing")
                 return
             if (ready)
-                transcriber.running = true
+                root.startLocalTranscription()
             else
                 root.fail("Local transcription backend is unavailable. Check settings.")
         })
@@ -1102,17 +1156,29 @@ PluginComponent {
             else if (root.sttState === "polishing")
                 aiTranscriber.running = true
             else
-                transcriber.running = true  // fail open: let whisper decide
+                root.startLocalTranscription()
         }
+    }
+
+    function startLocalTranscription() {
+        transcriber.launchedBackend = backend
+        transcriber.running = true
     }
 
     Process {
         id: transcriber
-        command: root.backend === "whisper.cpp"
-                 ? root.whisperCppCommand()
-                 : root.backend === "whisper-server"
-                 ? root.whisperServerCommand()
-                 : root.fasterWhisperCommand()
+        property string launchedBackend: "whisper.cpp"
+        command: {
+            if (launchedBackend === "whisper.cpp")
+                return root.whisperCppCommand()
+            if (launchedBackend === "whisper-server")
+                return root.whisperServerCommand()
+            if (launchedBackend === "parakeet")
+                return root.parakeetCommand()
+            if (launchedBackend === "parakeet-server")
+                return root.parakeetServerCommand()
+            return root.fasterWhisperCommand()
+        }
         stdout: StdioCollector {
             id: transcriptOut
             waitForEnd: true
@@ -1122,14 +1188,21 @@ PluginComponent {
             waitForEnd: true
         }
         onExited: exitCode => {
-            if (root.shuttingDown)
-                return
-            if (exitCode === 0)
-                root.handleTranscript(transcriptOut.text)
-            else
-                root.fail(root.backend + " failed (code " + exitCode + "): "
-                          + transcriptErr.text.trim().split("\n").slice(-1)[0])
+            if (!root.shuttingDown)
+                root.finishLocalTranscription(launchedBackend, exitCode, transcriptOut.text, transcriptErr.text)
         }
+    }
+
+    function finishLocalTranscription(launchedBackend, exitCode, out, err) {
+        if (exitCode !== 0) {
+            fail(launchedBackend + " failed (code " + exitCode + "): " + err.trim().split("\n").pop())
+            return
+        }
+        const transcript = parseLocalOutput(out, launchedBackend)
+        if (transcript === null)
+            fail(launchedBackend + " returned an invalid transcript")
+        else
+            handleTranscript(transcript)
     }
 
     // whisper.cpp prints the transcript straight to stdout, which the
@@ -1202,6 +1275,66 @@ PluginComponent {
                      "--form-string", "carry_initial_prompt=true")
         cmd.push(serverUrl + "/inference")
         return cmd
+    }
+
+    // Parakeet TDT via sherpa-onnx's offline CLI. It accepts a 16-bit mono WAV
+    // directly and writes a single JSON object to stdout (logs go to stderr),
+    // which parseLocalOutput() unwraps. Custom vocabulary is passed as
+    // sherpa-onnx hotwords with modified_beam_search; writing the hotwords file
+    // inside the private take directory keeps it scoped to this recording.
+    function parakeetCommand() {
+        const dir = parakeetModelDir
+        const base = ["sherpa-onnx-offline",
+                      "--encoder=" + dir + "/encoder.int8.onnx",
+                      "--decoder=" + dir + "/decoder.int8.onnx",
+                      "--joiner=" + dir + "/joiner.int8.onnx",
+                      "--tokens=" + dir + "/tokens.txt",
+                      "--model-type=nemo_transducer",
+                      "--num-threads=" + String(transcribeThreads),
+                      "--print-args=false"]
+        const words = vocabWords()
+            .map(w => w.replace(/[\r\n]+/g, " ").trim())
+            .filter(w => w.length > 0)
+        if (words.length === 0 || !sessionDir)
+            return base.concat([recordingPath])
+        const hotFile = sessionDir + "/parakeet-hotwords.txt"
+        const tool = base.concat([
+            "--decoding-method=modified_beam_search",
+            "--max-active-paths=4",
+            "--hotwords-file=" + hotFile,
+            "--modeling-unit=bpe",
+            "--bpe-vocab=" + dir + "/bpe.vocab",
+            recordingPath
+        ])
+        const script = 'd="$1"; n="$2"; shift 2; umask 077; ' +
+            ': > "$d/parakeet-hotwords.txt" || exit 1; ' +
+            'while [ "$n" -gt 0 ]; do printf "%s\\n" "$1" >> "$d/parakeet-hotwords.txt"; shift; n=$((n - 1)); done; ' +
+            'exec "$@"'
+        return ["sh", "-c", script, "whisperer", sessionDir, String(words.length)]
+            .concat(words, tool)
+    }
+
+    // parakeet-server: the resident sherpa-onnx offline WebSocket server does
+    // the inference; the bundled stdlib-only client sends the WAV and prints
+    // the same {"text": ...} JSON shape as the CLI.
+    function parakeetServerCommand() {
+        return ["python3", parakeetClientScript, parakeetServerUrl, recordingPath]
+    }
+
+    // whisper output is plain text; sherpa-onnx (CLI and helper client) emits a
+    // JSON object. Unwrap the last JSON line that carries a string "text".
+    function parseLocalOutput(out, launchedBackend) {
+        if (launchedBackend !== "parakeet" && launchedBackend !== "parakeet-server")
+            return out
+        const lines = out.trim().split("\n")
+        for (let i = lines.length - 1; i >= 0; i--) {
+            try {
+                const parsed = JSON.parse(lines[i])
+                if (parsed && typeof parsed.text === "string")
+                    return parsed.text
+            } catch (e) {}
+        }
+        return null
     }
 
     // AI transcription prompt: dictation rules plus the injected custom

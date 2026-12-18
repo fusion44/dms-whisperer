@@ -5,6 +5,7 @@ import qs.Common
 import qs.DCommon.Widgets
 import qs.Services
 import qs.Modules.Plugins
+import "scripts/parakeet.js" as Parakeet
 
 PluginSettings {
     id: settingsRoot
@@ -13,6 +14,8 @@ PluginSettings {
     readonly property string home: Quickshell.env("HOME")
     readonly property string modelsDir: home + "/.local/share/whisperer/models"
     readonly property string hfBase: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+    readonly property string parakeetClientScript: decodeURIComponent(
+        Qt.resolvedUrl("scripts/sherpa-ws-client.py").toString().replace(/^file:\/\//, ""))
 
     readonly property var catalog: [
         { name: "tiny.en", desc: "Fastest, lower accuracy", mb: 75, bytes: 77704715 },
@@ -27,16 +30,18 @@ PluginSettings {
     readonly property var backendMeta: ({
         "whisper.cpp":    { desc: "Local C++ engine. GPU via Vulkan/CUDA if your build supports it, otherwise CPU. Uses the downloadable models below." },
         "faster-whisper": { desc: "CTranslate2 reimplementation — the fastest option on CPU (int8). Needs the whisper-ctranslate2 command." },
-        "whisper-server": { desc: "A running whisper-server keeps the model loaded in RAM, so every dictation skips the model-load delay. Threads and GPU are fixed when the server starts; models hot-swap from the list below. See the README for setup." }
+        "whisper-server": { desc: "A running whisper-server keeps the model loaded in RAM, so every dictation skips the model-load delay. Threads and GPU are fixed when the server starts; models hot-swap from the list below. See the README for setup." },
+        "parakeet":       { desc: "NVIDIA Parakeet TDT 0.6B via sherpa-onnx — int8 CPU inference (AVX2/AVX512), auto-detects 25 European languages. Needs sherpa-onnx-offline on PATH; download the model below." },
+        "parakeet-server": { desc: "A running sherpa-onnx offline WebSocket server keeps Parakeet resident, skipping the ~2 s model load per dictation. Needs python3; see the README for the server command." }
     })
-    readonly property var backendOrder: ["whisper.cpp", "faster-whisper", "whisper-server"]
+    readonly property var backendOrder: ["whisper.cpp", "faster-whisper", "whisper-server", "parakeet", "parakeet-server"]
 
     // Which backends are available, and where they resolved (a binary path, or
     // the probed URL for whisper-server). Reactive: the detection list and the
     // picker rebuild when these change. whisper.cpp counts as present if any of
     // its binary names resolve; its model files are handled separately below.
-    property var backendAvail: ({ "whisper.cpp": false, "faster-whisper": false, "whisper-server": false })
-    property var backendPath: ({ "whisper.cpp": "", "faster-whisper": "", "whisper-server": "" })
+    property var backendAvail: ({ "whisper.cpp": false, "faster-whisper": false, "whisper-server": false, "parakeet": false, "parakeet-server": false })
+    property var backendPath: ({ "whisper.cpp": "", "faster-whisper": "", "whisper-server": "", "parakeet": "", "parakeet-server": "" })
 
     // The live backend selection, mirrored from the saved value so the
     // per-backend model UI (the whisper.cpp file manager vs the CLI name
@@ -61,9 +66,13 @@ PluginSettings {
     // hot-swaps the server to it), so the same warning applies.
     readonly property string selectedLocalModel: currentBackend === "faster-whisper"
         ? fwSelected
-        : activeModelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
+        : (currentBackend === "parakeet" || currentBackend === "parakeet-server")
+          ? pkSelected
+          : activeModelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
     readonly property bool englishOnlyMismatch:
         selectedLocalModel.endsWith(".en") && (curLanguage !== "en" || curTranslate)
+    readonly property bool parakeetTranslateMismatch:
+        (currentBackend === "parakeet" || currentBackend === "parakeet-server") && curTranslate
 
     // Hardware thread count, so the CPU-threads slider can't be pushed past what
     // the machine actually has. Falls back to 4 if nproc is unavailable.
@@ -104,15 +113,18 @@ PluginSettings {
     // arg, never spliced into the script, so any stored value is probe-safe.
     function detectBackends() {
         const url = PluginService.loadPluginData(pluginId, "serverUrl", "http://127.0.0.1:8910")
+        const pkUrl = PluginService.loadPluginData(pluginId, "parakeetServerUrl", "ws://127.0.0.1:6006")
         Proc.runCommand("whisperer.settings.detectBackends",
                         ["sh", "-c",
                          "p=$(command -v whisper-cli || command -v whisper-cpp || command -v whisper.cpp); [ -n \"$p\" ] && echo \"cpp=$p\"; "
                          + "p=$(command -v whisper-ctranslate2); [ -n \"$p\" ] && echo \"fw=$p\"; "
-                         + "curl -sf --max-time 2 -o /dev/null \"$1/health\" && echo \"srv=$1\"; true",
-                         "sh", url],
+                         + "p=$(command -v sherpa-onnx-offline); [ -n \"$p\" ] && echo \"pk=$p\"; "
+                         + "curl -sf --max-time 2 -o /dev/null \"$1/health\" && echo \"srv=$1\"; "
+                         + "python3 \"$2\" --probe \"$3\" >/dev/null 2>&1 && echo \"pks=$3\"; true",
+                         "sh", url, settingsRoot.parakeetClientScript, pkUrl],
                         (out, code) => {
-                            const keyMap = { "cpp": "whisper.cpp", "fw": "faster-whisper", "srv": "whisper-server" }
-                            const paths = { "whisper.cpp": "", "faster-whisper": "", "whisper-server": "" }
+                            const keyMap = { "cpp": "whisper.cpp", "fw": "faster-whisper", "srv": "whisper-server", "pk": "parakeet", "pks": "parakeet-server" }
+                            const paths = { "whisper.cpp": "", "faster-whisper": "", "whisper-server": "", "parakeet": "", "parakeet-server": "" }
                             for (const line of (out || "").split("\n")) {
                                 const i = line.indexOf("=")
                                 if (i === -1)
@@ -125,7 +137,9 @@ PluginSettings {
                             backendAvail = {
                                 "whisper.cpp": paths["whisper.cpp"].length > 0,
                                 "faster-whisper": paths["faster-whisper"].length > 0,
-                                "whisper-server": paths["whisper-server"].length > 0
+                                "whisper-server": paths["whisper-server"].length > 0,
+                                "parakeet": paths["parakeet"].length > 0,
+                                "parakeet-server": paths["parakeet-server"].length > 0
                             }
                         })
     }
@@ -317,7 +331,7 @@ PluginSettings {
 
         StyledText {
             width: parent.width
-            text: "Transcription engines found on your PATH — these are the options offered in the picker below."
+            text: "Transcription engines found on your PATH (or reachable at the configured server URL) — these are the options offered in the picker below."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
             wrapMode: Text.WordWrap
@@ -366,7 +380,8 @@ PluginSettings {
                     StyledText {
                         width: parent.width
                         text: engineRow.found ? engineRow.resolvedPath
-                              : engineRow.modelData === "whisper-server" ? "not running"
+                              : (engineRow.modelData === "whisper-server"
+                                 || engineRow.modelData === "parakeet-server") ? "not running"
                               : "not installed"
                         font.pixelSize: Theme.fontSizeSmall
                         color: Theme.surfaceVariantText
@@ -769,6 +784,204 @@ PluginSettings {
         }
     }
 
+    // Parakeet's model manager (sherpa-onnx). Models are directories with the
+    // encoder/decoder/joiner ONNX files + tokens; the release tarball is unpacked
+    // under ~/.local/share/whisperer/parakeet.
+    component ParakeetModels: Column {
+        width: parent.width
+        spacing: Theme.spacingS
+
+        function loadValue() {
+            settingsRoot.pkRefresh()
+        }
+        Component.onCompleted: loadValue()
+
+        StyledText {
+            text: "Model"
+            font.pixelSize: Theme.fontSizeMedium
+            font.weight: Font.Medium
+            color: Theme.surfaceText
+        }
+
+        StyledText {
+            width: parent.width
+            text: settingsRoot.currentBackend === "parakeet-server"
+                  ? "Download a model, then click it to make it active. The running server loads its model at startup — restart it after changing the selection. Parakeet detects languages automatically and does not translate."
+                  : "Download a model, then click it to make it active. Stored under ~/.local/share/whisperer/parakeet. Parakeet detects 25 European languages automatically; the Language and Translate settings are whisper-only, and custom vocabulary is applied as hotwords."
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            visible: settingsRoot.downloadError.length > 0
+            width: parent.width
+            implicitHeight: pkErrorRow.implicitHeight + Theme.spacingM
+            radius: Theme.cornerRadius
+            color: Qt.alpha(Theme.error, 0.12)
+            border.width: 1
+            border.color: Qt.alpha(Theme.error, 0.45)
+
+            Row {
+                id: pkErrorRow
+                anchors.fill: parent
+                anchors.margins: Theme.spacingS
+                spacing: Theme.spacingS
+
+                DIcon {
+                    name: "error_outline"
+                    size: Theme.iconSizeSmall
+                    color: Theme.error
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                StyledText {
+                    width: parent.width - Theme.iconSizeSmall - 28 - Theme.spacingS * 2
+                    text: settingsRoot.downloadError
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.error
+                    wrapMode: Text.WordWrap
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                DActionButton {
+                    iconName: "close"
+                    tooltipText: "Dismiss"
+                    buttonSize: 28
+                    anchors.verticalCenter: parent.verticalCenter
+                    onClicked: settingsRoot.downloadError = ""
+                }
+            }
+        }
+
+        Repeater {
+            model: settingsRoot.pkCatalog
+
+            Rectangle {
+                id: pkRow
+                required property var modelData
+
+                readonly property bool installed: settingsRoot.pkIsInstalled(modelData.name)
+                readonly property bool downloading: settingsRoot.pkIsDownloading(modelData.name)
+                readonly property bool active: settingsRoot.pkSelected === modelData.name
+                readonly property int percent: settingsRoot.pkShownPercent(modelData.name)
+
+                width: parent.width
+                height: downloading ? 74 : 60
+                radius: Theme.cornerRadius
+                color: active ? Qt.alpha(Theme.primary, 0.12) : Theme.surfaceContainerHigh
+                border.width: active ? 1 : 0
+                border.color: Qt.alpha(Theme.primary, 0.5)
+
+                Behavior on height {
+                    NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                }
+
+                Row {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.spacingM
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.verticalCenterOffset: pkRow.downloading ? -7 : 0
+                    spacing: Theme.spacingM
+
+                    DIcon {
+                        name: pkRow.downloading ? "downloading" : (pkRow.active ? "radio_button_checked" : (pkRow.installed ? "radio_button_unchecked" : "cloud_download"))
+                        size: Theme.iconSize
+                        color: (pkRow.active || pkRow.downloading) ? Theme.primary : Theme.surfaceVariantText
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    Column {
+                        spacing: 2
+                        anchors.verticalCenter: parent.verticalCenter
+
+                        StyledText {
+                            text: pkRow.modelData.name + "  ·  " + pkRow.modelData.mb + " MB"
+                            font.pixelSize: Theme.fontSizeMedium
+                            font.weight: pkRow.active ? Font.Medium : Font.Normal
+                            color: Theme.surfaceText
+                        }
+
+                        StyledText {
+                            text: pkRow.downloading
+                                  ? "Downloading… " + pkRow.percent + "% of " + pkRow.modelData.mb + " MB"
+                                  : (pkRow.installed ? "Cached — " + pkRow.modelData.desc : pkRow.modelData.desc)
+                            font.pixelSize: Theme.fontSizeSmall
+                            color: pkRow.downloading ? Theme.primary : Theme.surfaceVariantText
+                        }
+                    }
+                }
+
+                Rectangle {
+                    visible: pkRow.downloading
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: Theme.spacingM
+                    anchors.rightMargin: Theme.spacingM
+                    anchors.bottomMargin: 8
+                    height: 5
+                    radius: 2.5
+                    color: Qt.alpha(Theme.primary, 0.2)
+
+                    Rectangle {
+                        width: parent.width * pkRow.percent / 100
+                        height: parent.height
+                        radius: parent.radius
+                        color: Theme.primary
+
+                        Behavior on width {
+                            NumberAnimation { duration: 400; easing.type: Easing.OutQuad }
+                        }
+                    }
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    enabled: pkRow.installed && !pkRow.active
+                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                    onClicked: settingsRoot.pkSelect(pkRow.modelData)
+                }
+
+                Row {
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.spacingS
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.verticalCenterOffset: pkRow.downloading ? -7 : 0
+                    spacing: Theme.spacingXS
+
+                    DActionButton {
+                        visible: !pkRow.installed && !pkRow.downloading
+                        iconName: "download"
+                        tooltipText: "Download"
+                        buttonSize: 34
+                        anchors.verticalCenter: parent.verticalCenter
+                        onClicked: settingsRoot.pkDownload(pkRow.modelData)
+                    }
+
+                    DActionButton {
+                        visible: pkRow.downloading
+                        iconName: "close"
+                        tooltipText: "Cancel download"
+                        buttonSize: 34
+                        anchors.verticalCenter: parent.verticalCenter
+                        onClicked: settingsRoot.pkCancel(pkRow.modelData)
+                    }
+
+                    DActionButton {
+                        visible: pkRow.installed && !pkRow.downloading
+                        iconName: "delete"
+                        tooltipText: "Delete model files"
+                        iconColor: Theme.error
+                        buttonSize: 34
+                        anchors.verticalCenter: parent.verticalCenter
+                        onClicked: settingsRoot.pkDelete(pkRow.modelData)
+                    }
+                }
+            }
+        }
+    }
+
     // Model pickers need more room than SelectionSetting's fixed 200px
     // control, which elides long model names into ambiguity: full-width
     // dropdown, wide popup, fuzzy search over the whole catalog
@@ -902,7 +1115,7 @@ PluginSettings {
             visible: backendSelect.options.length <= 1
             width: parent.width
             wrapMode: Text.WordWrap
-            text: "Install faster-whisper (whisper-ctranslate2) for the fastest CPU engine, or run whisper-server to skip the model-load delay on every dictation — see the README."
+            text: "Install faster-whisper (whisper-ctranslate2), sherpa-onnx (Parakeet), or run whisper-server / parakeet-server to skip the model-load delay on every dictation — see the README."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
         }
@@ -1325,6 +1538,148 @@ PluginSettings {
         fwSelected = model.name
     }
 
+    // ── Parakeet (sherpa-onnx) model manager ────────────────────────────────
+    readonly property string pkDir: home + "/.local/share/whisperer/parakeet"
+    readonly property string pkReleaseBase: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    // bytes is the release tarball size (progress bar + truncation check).
+    readonly property var pkCatalog: [
+        { name: "parakeet-tdt-0.6b-v3", desc: "Multilingual (25 European languages), int8", mb: 466, bytes: 488251891, archive: "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8" }
+    ]
+    property var pkInstalled: []
+    property var pkDownloadPercent: ({})
+    property var pkCancelling: ({})
+    property string pkSelected: "parakeet-tdt-0.6b-v3"
+
+    function pkModelDir(name) {
+        return pkDir + "/" + name
+    }
+
+    // Match the exact cache location, not the same model in another cache.
+    // Bracket the leading slash so the regex does not match itself in argv.
+    function pkProbe(name) {
+        const part = pkModelDir(name) + ".part"
+        return "(^| )[/]" + part.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(/| |$)"
+    }
+
+    function pkIsInstalled(name) {
+        return pkInstalled.indexOf(name) !== -1
+    }
+
+    function pkIsDownloading(name) {
+        return pkDownloadPercent[name] !== undefined
+    }
+
+    function pkShownPercent(name) {
+        return Math.max(0, pkDownloadPercent[name] !== undefined ? pkDownloadPercent[name] : 0)
+    }
+
+    function pkRefresh() {
+        pkSelected = PluginService.loadPluginData(pluginId, "parakeetModel", "parakeet-tdt-0.6b-v3")
+        Proc.runCommand("whisperer.pk.scan",
+                        ["sh", "-c",
+                         Parakeet.modelCheck +
+                         'for d in "$1"/*; do case "$d" in *.part) continue;; esac; ' +
+                         '[ -d "$d" ] && valid_model "$d" && basename "$d"; done 2>/dev/null; ' +
+                         'for d in "$1"/*.part; do [ -d "$d" ] && echo "PART:$(basename "$d" .part)"; done 2>/dev/null; true',
+                         "sh", pkDir],
+                        (out, code) => {
+                            const installed = []
+                            const parts = []
+                            for (const line of (out || "").trim().split("\n")) {
+                                if (line.length === 0)
+                                    continue
+                                if (line.indexOf("PART:") === 0)
+                                    parts.push(line.slice(5))
+                                else
+                                    installed.push(line)
+                            }
+                            pkInstalled = installed
+                            const updated = Object.assign({}, pkDownloadPercent)
+                            let changed = false
+                            for (const name of parts) {
+                                if (updated[name] === undefined && pkCatalog.some(m => m.name === name)) {
+                                    updated[name] = 0
+                                    changed = true
+                                }
+                            }
+                            if (changed)
+                                pkDownloadPercent = updated
+                        })
+    }
+
+    function pkDownload(model) {
+        downloadError = ""
+        const updated = Object.assign({}, pkDownloadPercent)
+        updated[model.name] = -1
+        pkDownloadPercent = updated
+
+        const dir = pkModelDir(model.name)
+        const tmp = dir + ".part"
+        const url = pkReleaseBase + model.archive + ".tar.bz2"
+        const script = Parakeet.modelCheck
+            + 'tmp="$1"; url="$2"; dir="$3"; expected="$4"; '
+            + 'rm -rf "$tmp"; mkdir -p "$tmp" || exit 1; '
+            + 'curl -L -sS -f --connect-timeout 15 --speed-limit 1024 --speed-time 30 -o "$tmp/model.tar.bz2" "$url" || { rm -rf "$tmp"; exit 1; }; '
+            + 'actual=$(stat -c %s "$tmp/model.tar.bz2" 2>/dev/null || echo 0); '
+            + 'if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then echo "size-mismatch:$actual:$expected"; rm -rf "$tmp"; exit 3; fi; '
+            + 'tar xjf "$tmp/model.tar.bz2" -C "$tmp" --strip-components=1 || { rm -rf "$tmp"; exit 1; }; '
+            + 'rm -f "$tmp/model.tar.bz2"; '
+            + 'valid_model "$tmp" || { rm -rf "$tmp"; exit 1; }; '
+            + 'rm -rf "$dir"; mv "$tmp" "$dir"'
+        Proc.runCommand("whisperer.pk.download." + model.name,
+                        ["sh", "-c", script, "whisperer", tmp, url, dir, String(model.bytes || "")],
+                        (out, code) => {
+                            const done = Object.assign({}, pkDownloadPercent)
+                            delete done[model.name]
+                            pkDownloadPercent = done
+                            const wasCancelled = pkCancelling[model.name] === true
+                            const c = Object.assign({}, pkCancelling)
+                            delete c[model.name]
+                            pkCancelling = c
+                            if (code === 0) {
+                                if (typeof ToastService !== "undefined")
+                                    ToastService.showInfo(model.name + " downloaded")
+                            } else if (!wasCancelled) {
+                                Proc.runCommand("whisperer.pk.cleanupPart." + model.name,
+                                                ["rm", "-rf", tmp], () => {})
+                                const msg = formatDownloadError(model.name, code, out)
+                                downloadError = msg
+                                if (typeof ToastService !== "undefined")
+                                    ToastService.showError(msg)
+                            }
+                            pkRefresh()
+                        },
+                        50, Proc.noTimeout)
+    }
+
+    function pkCancel(model) {
+        const c = Object.assign({}, pkCancelling)
+        c[model.name] = true
+        pkCancelling = c
+        // Keep the literal ".part" path out of sh's argv so pkill -f cannot
+        // match and kill this cleanup shell before rm -rf runs.
+        Proc.runCommand("whisperer.pk.cancel." + model.name,
+                        ["sh", "-c", 'pkill -f "$2"; rm -rf "$1.part"',
+                         "_", pkModelDir(model.name), pkProbe(model.name)],
+                        (out, code) => {
+                            const done = Object.assign({}, pkDownloadPercent)
+                            delete done[model.name]
+                            pkDownloadPercent = done
+                            pkRefresh()
+                        })
+    }
+
+    function pkDelete(model) {
+        Proc.runCommand("whisperer.pk.delete." + model.name,
+                        ["rm", "-rf", pkModelDir(model.name)],
+                        () => pkRefresh())
+    }
+
+    function pkSelect(model) {
+        PluginService.savePluginData(pluginId, "parakeetModel", model.name)
+        pkSelected = model.name
+    }
+
     // Filters out non-conversational Gemini variants (TTS, embeddings, image
     // generation, live/native-audio, etc.) that can't do audio->text dictation
     readonly property var googleModelExclude: /(tts|embedding|live|native-audio|image|imagen|veo|aqa|learnlm|robotics|gemma)/
@@ -1394,6 +1749,7 @@ PluginSettings {
     Component.onCompleted: {
         refresh()
         fwRefresh()
+        pkRefresh()
         loadModelWarningState()
         fetchAiModels()
         fetchGoogleModels()
@@ -1515,6 +1871,64 @@ PluginSettings {
         }
     }
 
+    // Parakeet's counterpart of progressTimer: polls the in-flight release
+    // tarball size in the .part dir. The download shell carries the ".part"
+    // path in its args, so pkProbe matches it for the whole run — no false
+    // orphan during extraction (the archive is removed only after tar runs).
+    Timer {
+        id: pkProgressTimer
+        interval: 500
+        repeat: true
+        running: Object.keys(settingsRoot.pkDownloadPercent).length > 0
+        onTriggered: {
+            for (const name of Object.keys(settingsRoot.pkDownloadPercent)) {
+                const entry = settingsRoot.pkCatalog.find(m => m.name === name)
+                if (!entry)
+                    continue
+                if (settingsRoot.pkDownloadPercent[name] === -1) {
+                    const updated = Object.assign({}, settingsRoot.pkDownloadPercent)
+                    updated[name] = 0
+                    settingsRoot.pkDownloadPercent = updated
+                    continue
+                }
+                const modelDir = settingsRoot.pkModelDir(name)
+                Proc.runCommand("whisperer.pk.progress." + name,
+                                ["sh", "-c",
+                                 "stat -c %s \"$1.part/model.tar.bz2\" 2>/dev/null || echo 0; " +
+                                 "pgrep -fc \"$2\" 2>/dev/null || echo 0",
+                                 "_", modelDir, settingsRoot.pkProbe(name)],
+                                (out, code) => {
+                                    if (settingsRoot.pkDownloadPercent[name] === undefined)
+                                        return
+                                    const lines = out.trim().split("\n")
+                                    const size = parseInt(lines[0] || "0") || 0
+                                    const alive = (parseInt(lines[1] || "0") || 0) > 0
+                                    if (!alive) {
+                                        const done = Object.assign({}, settingsRoot.pkDownloadPercent)
+                                        delete done[name]
+                                        settingsRoot.pkDownloadPercent = done
+                                        Proc.runCommand("whisperer.pk.orphan." + name,
+                                                        ["sh", "-c",
+                                                         Parakeet.modelCheck +
+                                                         'rm -rf "$1.part"; valid_model "$1" && echo ok || echo gone',
+                                                         "_", modelDir],
+                                                        (res, rc) => {
+                                                            if (res.trim() !== "ok" && typeof ToastService !== "undefined")
+                                                                ToastService.showError(name + " download was interrupted")
+                                                            settingsRoot.pkRefresh()
+                                                        })
+                                        return
+                                    }
+                                    const prev = settingsRoot.pkDownloadPercent[name] || 0
+                                    const pct = size > 0 ? Math.round(size / entry.bytes * 100) : prev
+                                    const updated = Object.assign({}, settingsRoot.pkDownloadPercent)
+                                    updated[name] = Math.min(99, Math.max(prev, pct))
+                                    settingsRoot.pkDownloadPercent = updated
+                                })
+            }
+        }
+    }
+
     StyledText {
         width: parent.width
         text: "Right-click the mic in the bar for a quick toggle, left-click it to open the popout and hit Record, or run `dms ipc call whisperer toggle` (bind it to any free key you like), to dictate. Text is typed at the focused cursor when transcription finishes. `dms ipc call whisperer toggleAi` dictates via an AI provider instead (configured below)."
@@ -1530,6 +1944,14 @@ PluginSettings {
 
         BackendDetection {}
 
+        StringSetting {
+            settingKey: "parakeetServerUrl"
+            label: "Parakeet server URL"
+            description: "Address of the local sherpa-onnx offline WebSocket server. Requires python3. After saving a new address or starting the server, click Scan again above, then select parakeet-server below."
+            placeholder: "ws://127.0.0.1:6006"
+            defaultValue: "ws://127.0.0.1:6006"
+        }
+
         BackendSelect {
             settingKey: "backend"
             defaultValue: "whisper.cpp"
@@ -1544,12 +1966,13 @@ PluginSettings {
         }
 
         SliderSetting {
-            // whisper-server's thread count is fixed when the server starts, so
+            // Server backends fix their thread count when the server starts, so
             // the slider only applies to the CLI backends.
             visible: settingsRoot.currentBackend !== "whisper-server"
+                     && settingsRoot.currentBackend !== "parakeet-server"
             settingKey: "transcribeThreads"
             label: "CPU threads"
-            description: "CPU threads for local transcription (whisper.cpp -t / faster-whisper --threads). Capped at this machine's " + settingsRoot.cpuThreads + " hardware threads."
+            description: "CPU threads for local transcription (whisper.cpp -t / faster-whisper --threads / Parakeet --num-threads). Capped at this machine's " + settingsRoot.cpuThreads + " hardware threads."
             minimum: 1
             maximum: settingsRoot.cpuThreads
             defaultValue: Math.min(4, settingsRoot.cpuThreads)
@@ -1577,6 +2000,11 @@ PluginSettings {
         // download/delete), shown when that backend is selected.
         FasterWhisperModels {
             visible: settingsRoot.currentBackend === "faster-whisper"
+        }
+
+        ParakeetModels {
+            visible: settingsRoot.currentBackend === "parakeet"
+                     || settingsRoot.currentBackend === "parakeet-server"
         }
 
         // English-only (.en) model paired with a non-English language or the
@@ -1612,10 +2040,43 @@ PluginSettings {
             }
         }
 
+        // Parakeet does its own language detection and has no translate task;
+        // warn when the whisper-only Translate toggle is left on for it.
+        StyledRect {
+            visible: settingsRoot.parakeetTranslateMismatch
+            width: parent.width
+            height: pkTranslateWarnText.implicitHeight + Theme.spacingM * 2
+            radius: Theme.cornerRadius
+            color: Qt.alpha(Theme.warning, 0.15)
+
+            DIcon {
+                id: pkTranslateWarnIcon
+                name: "warning"
+                size: Theme.iconSize - 4
+                color: Theme.warning
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.spacingM
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            StyledText {
+                id: pkTranslateWarnText
+                anchors.left: pkTranslateWarnIcon.right
+                anchors.leftMargin: Theme.spacingS
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.spacingM
+                anchors.verticalCenter: parent.verticalCenter
+                wrapMode: Text.WordWrap
+                text: "Parakeet does not support translation. Disable “Translate to English” or pick a whisper backend for local translation (AI dictation handles translation itself)."
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.surfaceText
+            }
+        }
+
         SelectionSetting {
             settingKey: "language"
             label: "Language"
-            description: "Anything other than English requires a multilingual model (e.g. small)"
+            description: "Anything other than English requires a multilingual whisper model (e.g. small). Parakeet v3 auto-detects 25 European languages and ignores this setting."
             options: [
                 {label: "English", value: "en"},
                 {label: "Auto-detect", value: "auto"},
@@ -1629,7 +2090,7 @@ PluginSettings {
         ToggleSetting {
             settingKey: "translateToEnglish"
             label: "Translate to English"
-            description: "Output the dictation in English instead of the spoken language — whisper's translate task locally, and the AI model is instructed to translate"
+            description: "Output the dictation in English instead of the spoken language — whisper's translate task locally (not supported by Parakeet), and the AI model is instructed to translate"
             defaultValue: false
         }
 
