@@ -238,6 +238,10 @@ Parakeet notes:
   `bpe.vocab`, from `vocabWords()`). `parakeet-server` has no per-request hotword field, so the
   server's vocabulary is whatever it was started with.
 - GPU/CUDA builds of sherpa-onnx are not used; CPU int8 is the recommended path.
+- Both Parakeet backends offer two optional local formatting settings: **Remove hesitation sounds**
+  drops standalone fillers such as “um”, “uh”, and “ehm”; **Format spoken English numbers as digits**
+  converts phrases such as “thirteen point zero” to `13.0`. Leave number formatting off for
+  non-English dictation. Neither setting affects AI dictation or changes snippet expansions.
 
 #### parakeet-server (fastest)
 

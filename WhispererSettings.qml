@@ -2007,6 +2007,22 @@ PluginSettings {
                      || settingsRoot.currentBackend === "parakeet-server"
         }
 
+        ToggleSetting {
+            visible: settingsRoot.currentBackend === "parakeet" || settingsRoot.currentBackend === "parakeet-server"
+            settingKey: "parakeetRemoveHesitations"
+            label: "Remove hesitation sounds"
+            description: "Drop standalone sounds like “um”, “uh”, and “ehm” from Parakeet transcripts. Leaves words like “like” and “well” alone."
+            defaultValue: false
+        }
+
+        ToggleSetting {
+            visible: settingsRoot.currentBackend === "parakeet" || settingsRoot.currentBackend === "parakeet-server"
+            settingKey: "parakeetFormatEnglishNumbers"
+            label: "Format spoken English numbers as digits"
+            description: "Use for English dictation. Converts phrases like “thirteen point zero” to “13.0” and leaves existing digits alone."
+            defaultValue: false
+        }
+
         // English-only (.en) model paired with a non-English language or the
         // translate toggle: warn, because it silently produces garbage.
         StyledRect {

@@ -75,6 +75,8 @@ PluginComponent {
     readonly property string parakeetModelsDir: home + "/.local/share/whisperer/parakeet"
     readonly property string parakeetModelDir: parakeetModelsDir + "/" + parakeetModel
     property string parakeetServerUrl: "ws://127.0.0.1:6006"
+    property bool parakeetRemoveHesitations: false
+    property bool parakeetFormatEnglishNumbers: false
     readonly property string parakeetClientScript: decodeURIComponent(
         Qt.resolvedUrl("scripts/sherpa-ws-client.py").toString().replace(/^file:\/\//, ""))
     property string language: "en"
@@ -344,6 +346,8 @@ PluginComponent {
         serverUrl = PluginService.loadPluginData(whispererId, "serverUrl", "http://127.0.0.1:8910")
         parakeetModel = PluginService.loadPluginData(whispererId, "parakeetModel", "parakeet-tdt-0.6b-v3")
         parakeetServerUrl = PluginService.loadPluginData(whispererId, "parakeetServerUrl", "ws://127.0.0.1:6006")
+        parakeetRemoveHesitations = PluginService.loadPluginData(whispererId, "parakeetRemoveHesitations", false)
+        parakeetFormatEnglishNumbers = PluginService.loadPluginData(whispererId, "parakeetFormatEnglishNumbers", false)
         language = PluginService.loadPluginData(whispererId, "language", "en")
         translateToEnglish = PluginService.loadPluginData(whispererId, "translateToEnglish", false)
         typeText = PluginService.loadPluginData(whispererId, "typeText", true)
@@ -968,9 +972,12 @@ PluginComponent {
         return null
     }
 
-    function handleTranscript(rawText) {
+    function handleTranscript(rawText, launchedBackend) {
+        const isParakeet = launchedBackend === "parakeet" || launchedBackend === "parakeet-server"
         // Drop bracketed non-speech annotations ([BLANK_AUDIO], [MUSIC], ...)
-        const text = rawText.replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim()
+        let text = rawText.replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim()
+        if (isParakeet && parakeetRemoveHesitations)
+            text = Parakeet.removeHesitations(text)
         // Parenthesized sound descriptions ((wind blowing), ...) don't count
         // as speech either, but are kept in the output if real words exist
         const speechOnly = text.replace(/\([^)]*\)/g, " ")
@@ -986,7 +993,7 @@ PluginComponent {
             deliver(snippet.text.replace(/\\n/g, "\n"))
             return
         }
-        deliver(text)
+        deliver(isParakeet && parakeetFormatEnglishNumbers ? Parakeet.formatEnglishNumbers(text) : text)
     }
 
     function deliver(text) {
@@ -1202,7 +1209,7 @@ PluginComponent {
         if (transcript === null)
             fail(launchedBackend + " returned an invalid transcript")
         else
-            handleTranscript(transcript)
+            handleTranscript(transcript, launchedBackend)
     }
 
     // whisper.cpp prints the transcript straight to stdout, which the

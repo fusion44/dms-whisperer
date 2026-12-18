@@ -23,6 +23,7 @@ function harness() {
         Parakeet,
         parakeetModelDir: '/parakeet-models/parakeet-tdt-0.6b-v3',
         parakeetServerUrl: 'ws://127.0.0.1:6006',
+        parakeetRemoveHesitations: false, parakeetFormatEnglishNumbers: false,
         parakeetClientScript: '/plugin/scripts/sherpa-ws-client.py',
         recordingPath: '/runtime/recording.wav',
         serverUrl: 'http://127.0.0.1:8910', activeAiKey: 'test-key',
@@ -225,6 +226,60 @@ test('Parakeet rejects diagnostics and malformed responses without delivering th
         c.finishLocalTranscription(backend, 0, '{"text":""}', '');
         assert.equal(c.doneText, 'No speech detected');
     }
+});
+
+test('local Parakeet formatting options are independent and off by default', () => {
+    const input = 'Um, well, the value is, uh, thirteen point zero, not 13.00.';
+    for (const [removeHesitations, formatNumbers, expected] of [
+        [false, false, input],
+        [true, false, 'Well, the value is thirteen point zero, not 13.00.'],
+        [false, true, 'Um, well, the value is, uh, 13.0, not 13.00.'],
+        [true, true, 'Well, the value is 13.0, not 13.00.'],
+    ]) {
+        for (const backend of ['parakeet', 'parakeet-server']) {
+            const { context: c } = harness();
+            c.parakeetRemoveHesitations = removeHesitations;
+            c.parakeetFormatEnglishNumbers = formatNumbers;
+            c.finishLocalTranscription(backend, 0, JSON.stringify({ text: input }), '');
+            assert.equal(c.doneText, expected);
+        }
+    }
+    const { context: c } = harness();
+    c.parakeetRemoveHesitations = c.parakeetFormatEnglishNumbers = true;
+    c.backend = 'parakeet';
+    c.finishLocalTranscription('whisper.cpp', 0, input, '');
+    assert.equal(c.doneText, input);
+});
+
+test('hesitation filtering preserves words and skips filler-only takes', () => {
+    const { context: c } = harness();
+    c.parakeetRemoveHesitations = true;
+    c.finishLocalTranscription('parakeet', 0, '{"text":"Um, uh, (ehm)."}', '');
+    assert.equal(c.doneText, 'No speech detected');
+    c.finishLocalTranscription('parakeet', 0, '{"text":"We (uh) like hummus, well enough."}', '');
+    assert.equal(c.doneText, 'We like hummus, well enough.');
+});
+
+test('English formatting handles grouped cardinals and fractional zeros without rewriting identifiers', () => {
+    const { context: c } = harness();
+    c.parakeetFormatEnglishNumbers = true;
+    for (const [text, expected] of [
+        ['We counted one thousand two hundred and forty-five.', 'We counted 1245.'],
+        ['Use 13 point oh five zero or thirteen point eighteen.', 'Use 13.050 or 13.18.'],
+        ['One-to-one, version 13.0, and point to chapter twenty-one.', 'One-to-one, version 13.0, and point to chapter 21.'],
+        ['Point zero at éone and one_two.', 'Point 0 at éone and one_two.'],
+    ]) {
+        c.finishLocalTranscription('parakeet-server', 0, JSON.stringify({ text }), '');
+        assert.equal(c.doneText, expected);
+    }
+});
+
+test('Parakeet cleanup matches spoken snippet triggers without formatting expansions', () => {
+    const { context: c } = harness();
+    c.parakeetRemoveHesitations = c.parakeetFormatEnglishNumbers = true;
+    c.snippets = [{ trigger: 'three cheers', text: 'Three cheers!\\nHip hip hooray!' }];
+    c.finishLocalTranscription('parakeet', 0, '{"text":"Um, three cheers."}', '');
+    assert.equal(c.doneText, 'Three cheers!\nHip hip hooray!');
 });
 
 test('parakeet CLI command passes model files, threads, and safe hotwords file', () => {
