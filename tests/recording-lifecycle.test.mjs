@@ -41,7 +41,7 @@ function harness() {
         'fail', 'enterAiError', 'cancelAiError', 'fallbackToLocal', 'checkPreflight', 'fasterWhisperCommand',
         'startLocalTranscription', 'finishLocalTranscription', 'handleTranscript', 'matchSnippet', 'normalizePhrase',
         'hasSpeechChars', 'isSpeechChar', 'parakeetCommand', 'parakeetServerCommand', 'parseLocalOutput',
-        'duckMedia', 'restoreMedia', 'ensureAecModule']) {
+        'duckMedia', 'restoreMedia', 'ensureAecModule', 'stateLabel']) {
         const match = source.match(new RegExp(`^    function ${name}\\([^]*?^    }`, 'm'));
         assert.ok(match, `missing QML function ${name}`);
         vm.runInContext(match[0], context);
@@ -272,6 +272,17 @@ test('English formatting handles grouped cardinals and fractional zeros without 
         c.finishLocalTranscription('parakeet-server', 0, JSON.stringify({ text }), '');
         assert.equal(c.doneText, expected);
     }
+});
+
+test('Parakeet shows transcribing even when translation is enabled for AI', () => {
+    const { context: c } = harness();
+    Object.assign(c, { sttState: 'transcribing', translateToEnglish: true, modelName: 'model' });
+    for (const backend of ['parakeet', 'parakeet-server']) {
+        c.backend = backend;
+        assert.equal(c.stateLabel(), 'Transcribing (model)…');
+    }
+    c.backend = 'whisper.cpp';
+    assert.equal(c.stateLabel(), 'Translating (model)…');
 });
 
 test('Parakeet cleanup matches spoken snippet triggers without formatting expansions', () => {

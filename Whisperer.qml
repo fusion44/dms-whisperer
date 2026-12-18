@@ -1067,7 +1067,8 @@ PluginComponent {
         case "stopping":
             return "Stopping…"
         case "transcribing":
-            return (translateToEnglish ? "Translating (" : "Transcribing (") + modelName + ")…"
+            return (translateToEnglish && backend !== "parakeet" && backend !== "parakeet-server"
+                    ? "Translating (" : "Transcribing (") + modelName + ")…"
         case "polishing":
             return "Transcribing with AI (" + activeAiModelShort + ")…"
         case "aiError":

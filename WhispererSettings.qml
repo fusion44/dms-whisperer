@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Templates as T
 import Quickshell
 import Quickshell.Io
 import qs.Common
@@ -71,8 +72,7 @@ PluginSettings {
           : activeModelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
     readonly property bool englishOnlyMismatch:
         selectedLocalModel.endsWith(".en") && (curLanguage !== "en" || curTranslate)
-    readonly property bool parakeetTranslateMismatch:
-        (currentBackend === "parakeet" || currentBackend === "parakeet-server") && curTranslate
+    readonly property bool parakeetSelected: currentBackend === "parakeet" || currentBackend === "parakeet-server"
 
     // Hardware thread count, so the CPU-threads slider can't be pushed past what
     // the machine actually has. Falls back to 4 if nproc is unavailable.
@@ -331,7 +331,7 @@ PluginSettings {
 
         StyledText {
             width: parent.width
-            text: "Transcription engines found on your PATH (or reachable at the configured server URL) — these are the options offered in the picker below."
+            text: "Engines are available when found on DMS’s PATH or reachable at the configured server URL."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
             wrapMode: Text.WordWrap
@@ -1048,24 +1048,13 @@ PluginSettings {
         }
     }
 
-    // Local-backend picker. Options are only the backends detected on PATH,
-    // plus the currently-saved one even if uninstalled (so a removed tool's
-    // selection isn't silently dropped). Mirrors the choice into currentBackend
-    // so the whisper.cpp-only UI can react.
+    // List every backend, but only allow detected engines to be selected.
     component BackendSelect: Column {
         id: backendSelect
 
         required property string settingKey
         property string defaultValue: "whisper.cpp"
         property string value: defaultValue
-
-        readonly property var options: {
-            const opts = []
-            for (const key of settingsRoot.backendOrder)
-                if (settingsRoot.backendAvail[key] || key === backendSelect.value)
-                    opts.push(key)
-            return opts
-        }
 
         width: parent.width
         spacing: Theme.spacingS
@@ -1100,22 +1089,96 @@ PluginSettings {
             wrapMode: Text.WordWrap
         }
 
-        DDropdown {
+        T.Button {
+            id: trigger
             width: parent.width
-            currentValue: backendSelect.value
-            options: backendSelect.options
-            onValueChanged: newValue => {
-                backendSelect.value = newValue
-                settingsRoot.currentBackend = newValue
-                settingsRoot.saveValue(backendSelect.settingKey, newValue)
+            implicitHeight: 40
+            text: backendSelect.value
+            Accessible.name: "Local backend: " + text
+            onClicked: choices.open()
+            background: Rectangle {
+                radius: Theme.cornerRadius
+                color: Theme.surfaceContainerHighest
+                border.color: trigger.visualFocus ? Theme.primary : Theme.outline
+            }
+            contentItem: StyledText {
+                leftPadding: Theme.spacingM
+                verticalAlignment: Text.AlignVCenter
+                text: trigger.text + "  ▾"
+                color: Theme.surfaceText
+            }
+
+            T.Popup {
+                id: choices
+                y: trigger.height + 2
+                width: trigger.width
+                height: contentItem.implicitHeight + topPadding + bottomPadding
+                padding: 4
+                focus: true
+                closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
+                onOpened: {
+                    for (let i = 0; i < backendRows.count; ++i) {
+                        const item = backendRows.itemAt(i)
+                        if (item.enabled) {
+                            item.forceActiveFocus()
+                            break
+                        }
+                    }
+                }
+                onClosed: if (trigger.visible) trigger.forceActiveFocus()
+                background: Rectangle {
+                    radius: Theme.cornerRadius
+                    color: Theme.surfaceContainerHigh
+                    border.color: Theme.outline
+                }
+                contentItem: Column {
+                    Repeater {
+                        id: backendRows
+                        model: {
+                            const available = []
+                            const unavailable = []
+                            for (const key of settingsRoot.backendOrder)
+                                (settingsRoot.backendAvail[key] ? available : unavailable).push(key)
+                            return available.concat(unavailable)
+                        }
+                        delegate: T.ItemDelegate {
+                            id: option
+                            required property string modelData
+                            width: parent.width
+                            implicitHeight: 36
+                            enabled: settingsRoot.backendAvail[modelData] === true
+                            hoverEnabled: true
+                            focusPolicy: Qt.StrongFocus
+                            text: modelData + (enabled ? "" : " — Not detected")
+                            highlighted: modelData === backendSelect.value
+                            background: Rectangle {
+                                radius: Theme.cornerRadius
+                                color: option.enabled && (option.hovered || option.visualFocus || option.highlighted)
+                                       ? Theme.surfaceContainerHighest : "transparent"
+                            }
+                            contentItem: StyledText {
+                                leftPadding: Theme.spacingM
+                                verticalAlignment: Text.AlignVCenter
+                                text: option.text
+                                color: option.enabled ? Theme.surfaceText : Qt.alpha(Theme.surfaceVariantText, 0.65)
+                            }
+                            onClicked: {
+                                backendSelect.value = modelData
+                                settingsRoot.currentBackend = modelData
+                                settingsRoot.saveValue(backendSelect.settingKey, modelData)
+                                choices.close()
+                            }
+                        }
+                    }
+                }
             }
         }
 
         StyledText {
-            visible: backendSelect.options.length <= 1
+            visible: settingsRoot.backendOrder.some(key => !settingsRoot.backendAvail[key])
             width: parent.width
             wrapMode: Text.WordWrap
-            text: "Install faster-whisper (whisper-ctranslate2), sherpa-onnx (Parakeet), or run whisper-server / parakeet-server to skip the model-load delay on every dictation — see the README."
+            text: "Not detected? Install the engine on DMS’s PATH or configure an existing server, then rescan in Advanced."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
         }
@@ -1929,75 +1992,144 @@ PluginSettings {
         }
     }
 
-    StyledText {
-        width: parent.width
-        text: "Right-click the mic in the bar for a quick toggle, left-click it to open the popout and hit Record, or run `dms ipc call whisperer toggle` (bind it to any free key you like), to dictate. Text is typed at the focused cursor when transcription finishes. `dms ipc call whisperer toggleAi` dictates via an AI provider instead (configured below)."
-        font.pixelSize: Theme.fontSizeMedium
-        color: Theme.surfaceVariantText
-        wrapMode: Text.WordWrap
+    readonly property var pages: [
+        { key: "dictation", title: "Recording & local transcription", icon: "mic", hint: "Microphone and output for both modes; Whisper and Parakeet settings" },
+        { key: "ai", title: "Cloud AI transcription", icon: "auto_awesome", hint: "OpenRouter or Google, API keys, model and style" },
+        { key: "vocabulary", title: "Vocabulary", icon: "menu_book", hint: "Custom words and voice snippets" },
+        { key: "advanced", title: "Advanced", icon: "tune", hint: "Existing servers, engine status and performance" }
+    ]
+    property string page: ""
+
+    function navigate(key) {
+        const previous = page
+        page = key
+        if (key) {
+            pageBack.forceActiveFocus()
+        } else {
+            const index = pages.findIndex(entry => entry.key === previous)
+            if (index >= 0)
+                pageRows.itemAt(index)?.focusEntry()
+        }
     }
 
-    // ── Transcription ──────────────────────────────────────────────────────
+    // Keep the existing plugin host and its scrolling; only switch visible
+    // cards. Hidden controls still participate in PluginSettings.loadValue.
+    component NavRow: T.Button {
+        id: row
+        required property string iconName
+        property string hint: ""
+        width: parent.width
+        implicitHeight: Math.max(44, labels.implicitHeight + 20)
+        focusPolicy: Qt.StrongFocus
+        hoverEnabled: true
+        Accessible.description: hint
+        background: Rectangle {
+            radius: Theme.cornerRadius
+            color: row.down || row.hovered || row.visualFocus ? Theme.surfaceContainerHighest : Theme.surfaceContainerHigh
+        }
+        contentItem: Item {
+            DIcon {
+                id: leadingIcon
+                name: row.iconName
+                size: Theme.iconSize
+                color: Theme.primary
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.spacingM
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Column {
+                id: labels
+                anchors.left: leadingIcon.right
+                anchors.leftMargin: Theme.spacingM
+                anchors.right: trailingIcon.left
+                anchors.rightMargin: Theme.spacingS
+                anchors.verticalCenter: parent.verticalCenter
+                StyledText {
+                    width: parent.width
+                    text: row.text
+                    font.pixelSize: Theme.fontSizeMedium
+                    color: Theme.surfaceText
+                    wrapMode: Text.Wrap
+                }
+                StyledText {
+                    width: parent.width
+                    visible: row.hint !== ""
+                    text: row.hint
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceVariantText
+                    wrapMode: Text.Wrap
+                }
+            }
+            DIcon {
+                id: trailingIcon
+                name: "chevron_right"
+                visible: row.hint !== ""
+                size: Theme.iconSizeSmall
+                color: Theme.surfaceVariantText
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.spacingM
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+    }
+
+    Column {
+        width: parent.width
+        visible: settingsRoot.page === ""
+        spacing: 2
+
+        Repeater {
+            id: pageRows
+            model: settingsRoot.pages
+            delegate: Column {
+                id: pageEntry
+                required property var modelData
+                width: parent.width
+                function focusEntry() { entryButton.forceActiveFocus() }
+
+                StyledText {
+                    width: parent.width
+                    visible: pageEntry.modelData.key === "advanced"
+                    height: implicitHeight + Theme.spacingL
+                    verticalAlignment: Text.AlignBottom
+                    text: "More"
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.surfaceVariantText
+                }
+                NavRow {
+                    id: entryButton
+                    text: pageEntry.modelData.title
+                    hint: pageEntry.modelData.hint
+                    iconName: pageEntry.modelData.icon
+                    onClicked: settingsRoot.navigate(pageEntry.modelData.key)
+                }
+            }
+        }
+    }
+
+    NavRow {
+        id: pageBack
+        visible: settingsRoot.page !== ""
+        text: settingsRoot.pages.find(entry => entry.key === settingsRoot.page)?.title ?? ""
+        iconName: "arrow_back"
+        Accessible.name: "Back to Whisperer — " + text
+        onClicked: settingsRoot.navigate("")
+    }
 
     Card {
-        title: "Transcription"
-
-        BackendDetection {}
-
-        StringSetting {
-            settingKey: "parakeetServerUrl"
-            label: "Parakeet server URL"
-            description: "Address of the local sherpa-onnx offline WebSocket server. Requires python3. After saving a new address or starting the server, click Scan again above, then select parakeet-server below."
-            placeholder: "ws://127.0.0.1:6006"
-            defaultValue: "ws://127.0.0.1:6006"
-        }
+        visible: settingsRoot.page === "dictation"
+        title: "Engine & model"
 
         BackendSelect {
             settingKey: "backend"
             defaultValue: "whisper.cpp"
         }
 
-        ToggleSetting {
-            visible: settingsRoot.currentBackend === "whisper.cpp" && settingsRoot.whisperGpuCapable
-            settingKey: "whisperUseGpu"
-            label: "Use GPU (Vulkan/CUDA)"
-            description: "Offload transcription to the GPU. Integrated GPUs are often slower than the CPU, so benchmark before leaving it on. Off adds --no-gpu."
-            defaultValue: false
-        }
-
-        SliderSetting {
-            // Server backends fix their thread count when the server starts, so
-            // the slider only applies to the CLI backends.
-            visible: settingsRoot.currentBackend !== "whisper-server"
-                     && settingsRoot.currentBackend !== "parakeet-server"
-            settingKey: "transcribeThreads"
-            label: "CPU threads"
-            description: "CPU threads for local transcription (whisper.cpp -t / faster-whisper --threads / Parakeet --num-threads). Capped at this machine's " + settingsRoot.cpuThreads + " hardware threads."
-            minimum: 1
-            maximum: settingsRoot.cpuThreads
-            defaultValue: Math.min(4, settingsRoot.cpuThreads)
-            unit: ""
-        }
-
-        StringSetting {
-            visible: settingsRoot.currentBackend === "whisper-server"
-            settingKey: "serverUrl"
-            label: "Server URL"
-            description: "Base URL of the running whisper-server. CPU threads and GPU are set by the server's own startup flags — language, translate, vocabulary, and the model picked below still apply. After starting or stopping the server, hit the rescan button above."
-            placeholder: "http://127.0.0.1:8910"
-            defaultValue: "http://127.0.0.1:8910"
-        }
-
-        // The ggml model manager serves both whisper.cpp (click = set the CLI's
-        // model) and whisper-server (click = hot-swap via POST /load) — the two
-        // share the same model files and the same modelPath selection.
         WhisperCppModels {
             visible: settingsRoot.currentBackend === "whisper.cpp"
                      || settingsRoot.currentBackend === "whisper-server"
         }
 
-        // faster-whisper's downloadable model manager (cached indicator +
-        // download/delete), shown when that backend is selected.
         FasterWhisperModels {
             visible: settingsRoot.currentBackend === "faster-whisper"
         }
@@ -2006,6 +2138,11 @@ PluginSettings {
             visible: settingsRoot.currentBackend === "parakeet"
                      || settingsRoot.currentBackend === "parakeet-server"
         }
+    }
+
+    Card {
+        visible: settingsRoot.page === "dictation"
+        title: "Transcript formatting"
 
         ToggleSetting {
             visible: settingsRoot.currentBackend === "parakeet" || settingsRoot.currentBackend === "parakeet-server"
@@ -2056,43 +2193,20 @@ PluginSettings {
             }
         }
 
-        // Parakeet does its own language detection and has no translate task;
-        // warn when the whisper-only Translate toggle is left on for it.
-        StyledRect {
-            visible: settingsRoot.parakeetTranslateMismatch
+        StyledText {
+            visible: settingsRoot.parakeetSelected
             width: parent.width
-            height: pkTranslateWarnText.implicitHeight + Theme.spacingM * 2
-            radius: Theme.cornerRadius
-            color: Qt.alpha(Theme.warning, 0.15)
-
-            DIcon {
-                id: pkTranslateWarnIcon
-                name: "warning"
-                size: Theme.iconSize - 4
-                color: Theme.warning
-                anchors.left: parent.left
-                anchors.leftMargin: Theme.spacingM
-                anchors.verticalCenter: parent.verticalCenter
-            }
-
-            StyledText {
-                id: pkTranslateWarnText
-                anchors.left: pkTranslateWarnIcon.right
-                anchors.leftMargin: Theme.spacingS
-                anchors.right: parent.right
-                anchors.rightMargin: Theme.spacingM
-                anchors.verticalCenter: parent.verticalCenter
-                wrapMode: Text.WordWrap
-                text: "Parakeet does not support translation. Disable “Translate to English” or pick a whisper backend for local translation (AI dictation handles translation itself)."
-                font.pixelSize: Theme.fontSizeSmall
-                color: Theme.surfaceText
-            }
+            text: "Parakeet detects the spoken language automatically."
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
         }
 
         SelectionSetting {
+            visible: !settingsRoot.parakeetSelected
             settingKey: "language"
             label: "Language"
-            description: "Anything other than English requires a multilingual whisper model (e.g. small). Parakeet v3 auto-detects 25 European languages and ignores this setting."
+            description: "Anything other than English requires a multilingual Whisper model (e.g. small)."
             options: [
                 {label: "English", value: "en"},
                 {label: "Auto-detect", value: "auto"},
@@ -2106,9 +2220,45 @@ PluginSettings {
         ToggleSetting {
             settingKey: "translateToEnglish"
             label: "Translate to English"
-            description: "Output the dictation in English instead of the spoken language — whisper's translate task locally (not supported by Parakeet), and the AI model is instructed to translate"
+            description: settingsRoot.parakeetSelected
+                         ? "Applies to cloud AI transcription only. Parakeet keeps the spoken language."
+                         : "Translate to English in local Whisper and cloud AI transcription."
             defaultValue: false
         }
+    }
+
+    Card {
+        visible: settingsRoot.page === "dictation"
+        title: "Recording"
+
+        ToggleSetting {
+            settingKey: "autoStopEnabled"
+            label: "Auto-stop on silence"
+            description: "Stop dictation automatically after a stretch of silence. Only arms once you've actually said something, so it won't cut off a slow start. When off, recording keeps going until you stop it — click the recording overlay, right-click the pill, hit Stop in the popout, or trigger your keybind again (5 minute cap either way)."
+            defaultValue: false
+        }
+
+        SliderSetting {
+            settingKey: "autoStopSeconds"
+            label: "Silence before auto-stop"
+            description: "How long a pause has to last before dictation stops — raise it if you like to think mid-sentence"
+            minimum: 1
+            maximum: 15
+            defaultValue: 3
+            unit: "s"
+        }
+
+        ToggleSetting {
+            settingKey: "cancelBackgroundMusic"
+            label: "Cancel background music"
+            description: "Dictate over music playing on speakers. When PipeWire echo cancellation is available it removes the speaker audio from the recording before transcription; otherwise it just pauses your media players while you record. Off by default, and if anything fails it falls back to the plain microphone."
+            defaultValue: false
+        }
+    }
+
+    Card {
+        visible: settingsRoot.page === "dictation"
+        title: "Output & feedback"
 
         ToggleSetting {
             settingKey: "typeText"
@@ -2130,16 +2280,37 @@ PluginSettings {
             description: "Play a soft chime when recording starts, finishes, or fails"
             defaultValue: true
         }
+
+        SelectionSetting {
+            settingKey: "overlayPosition"
+            label: "Overlay position"
+            description: "Screen edge where the recording overlay pops up"
+            options: [
+                { label: "Bottom", value: "bottom" },
+                { label: "Top", value: "top" }
+            ]
+            defaultValue: "bottom"
+        }
     }
 
-    // ── AI cleanup ─────────────────────────────────────────────────────────
-
     Card {
-        title: "AI cleanup"
+        visible: settingsRoot.page === "ai"
+        title: "Active provider"
+
+        SelectionSetting {
+            settingKey: "aiProvider"
+            label: "Active provider"
+            description: "Which provider AI dictation (toggleAi) uses"
+            options: [
+                { label: "OpenRouter", value: "openrouter" },
+                { label: "Google (Gemini API)", value: "google" }
+            ]
+            defaultValue: "openrouter"
+        }
 
         StyledText {
             width: parent.width
-            text: "Run `dms ipc call whisperer toggleAi` (bind it to a key of your choice) and the audio recording is sent straight to an audio-capable model, which transcribes and formats it in one pass — rambling in, clear formatted text out. Your custom vocabulary and snippet triggers are included in the prompt, and snippets expand here too when the whole dictation matches a trigger. Triggering AI dictation while already recording also finishes the current recording with AI transcription. On failure it falls back to local whisper. Configure each provider in its tab, then pick which one is active below."
+            text: "AI dictation sends audio to the active provider for transcription and cleanup. Configure either provider below."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
             wrapMode: Text.WordWrap
@@ -2216,17 +2387,11 @@ PluginSettings {
                 defaultValue: "gemini-2.5-flash"
             }
         }
+    }
 
-        SelectionSetting {
-            settingKey: "aiProvider"
-            label: "Active provider"
-            description: "Which provider AI dictation (toggleAi) uses"
-            options: [
-                { label: "OpenRouter", value: "openrouter" },
-                { label: "Google (Gemini API)", value: "google" }
-            ]
-            defaultValue: "openrouter"
-        }
+    Card {
+        visible: settingsRoot.page === "ai"
+        title: "Style"
 
         StringSetting {
             settingKey: "aiStyle"
@@ -2237,21 +2402,9 @@ PluginSettings {
         }
     }
 
-    // ── Snippets & vocabulary ──────────────────────────────────────────────
-
     Card {
-        title: "Snippets & vocabulary"
-
-        ListSettingWithInput {
-            settingKey: "snippets"
-            label: "Voice snippets"
-            description: "Speak a trigger phrase on its own and the full text is typed instead of the transcript. Works with both local and AI dictation; the whole dictation must match the trigger, ignoring case and punctuation. Use \\n in the text for a line break."
-            defaultValue: []
-            fields: [
-                {id: "trigger", label: "Trigger phrase", placeholder: "sign off", width: 160, required: true},
-                {id: "text", label: "Text to type", placeholder: "Best regards,\\nDaniel", width: 300, required: true}
-            ]
-        }
+        visible: settingsRoot.page === "vocabulary"
+        title: "Custom vocabulary"
 
         ListSettingWithInput {
             settingKey: "customWords"
@@ -2264,45 +2417,76 @@ PluginSettings {
         }
     }
 
-    // ── Recording ──────────────────────────────────────────────────────────
+    Card {
+        visible: settingsRoot.page === "vocabulary"
+        title: "Voice snippets"
+
+        ListSettingWithInput {
+            settingKey: "snippets"
+            label: "Voice snippets"
+            description: "Speak a trigger phrase on its own and the full text is typed instead of the transcript. Works with both local and AI dictation; the whole dictation must match the trigger, ignoring case and punctuation. Use \\n in the text for a line break."
+            defaultValue: []
+            fields: [
+                {id: "trigger", label: "Trigger phrase", placeholder: "sign off", width: 160, required: true},
+                {id: "text", label: "Text to type", placeholder: "Best regards,\\nDaniel", width: 300, required: true}
+            ]
+        }
+    }
 
     Card {
-        title: "Recording"
+        visible: settingsRoot.page === "advanced"
+        title: "Existing server connections"
+
+        StringSetting {
+            settingKey: "serverUrl"
+            label: "Whisper server URL"
+            description: "Base URL of the running whisper-server. CPU threads and GPU are set by the server's own startup flags — language, translate, vocabulary, and the model picked below still apply. After starting or stopping the server, rescan in Detected engines below."
+            placeholder: "http://127.0.0.1:8910"
+            defaultValue: "http://127.0.0.1:8910"
+        }
+
+        StringSetting {
+            settingKey: "parakeetServerUrl"
+            label: "Parakeet server URL"
+            description: "Address of an existing sherpa-onnx offline WebSocket server. Whisperer is a client only; it does not start the server. Requires python3. After saving the address, rescan in Detected engines below, then select parakeet-server in Dictation."
+            placeholder: "ws://127.0.0.1:6006"
+            defaultValue: "ws://127.0.0.1:6006"
+        }
+
+    }
+
+    Card {
+        visible: settingsRoot.page === "advanced"
+        title: ""
+
+        BackendDetection {}
+    }
+
+    Card {
+        visible: settingsRoot.page === "advanced" && settingsRoot.currentBackend !== "whisper-server"
+                 && settingsRoot.currentBackend !== "parakeet-server"
+        title: "Performance"
 
         ToggleSetting {
-            settingKey: "autoStopEnabled"
-            label: "Auto-stop on silence"
-            description: "Stop dictation automatically after a stretch of silence. Only arms once you've actually said something, so it won't cut off a slow start. When off, recording keeps going until you stop it — click the recording overlay, right-click the pill, hit Stop in the popout, or trigger your keybind again (5 minute cap either way)."
+            visible: settingsRoot.currentBackend === "whisper.cpp" && settingsRoot.whisperGpuCapable
+            settingKey: "whisperUseGpu"
+            label: "Use GPU (Vulkan/CUDA)"
+            description: "Offload transcription to the GPU. Integrated GPUs are often slower than the CPU, so benchmark before leaving it on. Off adds --no-gpu."
             defaultValue: false
         }
 
         SliderSetting {
-            settingKey: "autoStopSeconds"
-            label: "Silence before auto-stop"
-            description: "How long a pause has to last before dictation stops — raise it if you like to think mid-sentence"
+            // Server backends fix their thread count when the server starts, so
+            // the slider only applies to the CLI backends.
+            visible: settingsRoot.currentBackend !== "whisper-server"
+                     && settingsRoot.currentBackend !== "parakeet-server"
+            settingKey: "transcribeThreads"
+            label: "CPU threads"
+            description: "CPU threads for local transcription (whisper.cpp -t / faster-whisper --threads / Parakeet --num-threads). Capped at this machine's " + settingsRoot.cpuThreads + " hardware threads."
             minimum: 1
-            maximum: 15
-            defaultValue: 3
-            unit: "s"
-        }
-
-        ToggleSetting {
-            settingKey: "cancelBackgroundMusic"
-            label: "Cancel background music"
-            description: "Dictate over music playing on speakers. When PipeWire echo cancellation is available it removes the speaker audio from the recording before transcription; otherwise it just pauses your media players while you record. Off by default, and if anything fails it falls back to the plain microphone."
-            defaultValue: false
-        }
-
-        SelectionSetting {
-            settingKey: "overlayPosition"
-            label: "Overlay position"
-            description: "Screen edge where the recording overlay pops up"
-            options: [
-                { label: "Bottom", value: "bottom" },
-                { label: "Top", value: "top" }
-            ]
-            defaultValue: "bottom"
+            maximum: settingsRoot.cpuThreads
+            defaultValue: Math.min(4, settingsRoot.cpuThreads)
+            unit: ""
         }
     }
-
 }

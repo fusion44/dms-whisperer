@@ -96,7 +96,7 @@ Enable Whisperer in Settings → Plugins and keep the snapshot installed until y
 1. **A local backend** — see [Local backends](#local-backends). whisper.cpp is the default and the
    plugin finds it on `PATH` automatically (the settings page shows a ✓ with the detected path, or a
    warning + re-detect button). To use faster-whisper instead, install it and pick it under
-   **Settings → Transcription → Local backend** — only installed backends are offered.
+   **Settings → Recording & local transcription → Local backend** — unavailable backends are greyed out.
 2. **Choose a model** — whisper.cpp, faster-whisper, and Parakeet each have a model manager in the
    settings (DMS Settings → Plugins → Whisperer) with download / cached / delete. `base.en` is a good
    whisper default; for Parakeet download `parakeet-tdt-0.6b-v3` and click it to make it active.
@@ -116,8 +116,9 @@ transcription is just its fallback.)
 
 Local transcription runs through a **backend** you install yourself — the plugin bundles none of
 them (no binaries, no vendored source). Whisperer auto-detects which are on your `PATH` and lets you
-choose one in **Settings → Transcription → Local backend**; only installed backends appear in the
-picker. None of this is needed for **AI dictation**, which runs on a cloud provider and only needs
+choose one in **Settings → Recording & local transcription → Local backend**. The picker lists
+all supported engines and greys out those not detected. None of this is needed for **AI dictation**,
+which runs on a cloud provider and only needs
 an API key (local transcription is just its fallback) — if you only use AI mode, skip this section.
 
 | Backend | Command | Model source | Best for |
@@ -191,7 +192,7 @@ sudo dnf install pipx && pipx install whisper-ctranslate2
 ```
 
 Make sure `~/.local/bin` is on your `PATH` so the pipx command is found (`command -v
-whisper-ctranslate2` should print a path). Download a model in **Settings → Transcription → Model**,
+whisper-ctranslate2` should print a path). Download a model in **Settings → Recording & local transcription → Engine & model**,
 then select it. The plugin runs it with `--compute_type auto`, so CPU gets int8 and a CUDA-enabled
 CTranslate2 uses the GPU automatically.
 
@@ -211,7 +212,7 @@ nix profile install nixpkgs#sherpa-onnx
 # and make sure sherpa-onnx-offline is on PATH.
 ```
 
-Then open **Settings → Transcription → Model**, download **parakeet-tdt-0.6b-v3** (~466 MB
+Then open **Settings → Recording & local transcription → Engine & model**, download **parakeet-tdt-0.6b-v3** (~466 MB
 compressed, ~641 MB unpacked), and click it to make it active. The download comes from the
 `sherpa-onnx` GitHub release (`sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2`) and is unpacked to
 `~/.local/share/whisperer/parakeet/parakeet-tdt-0.6b-v3/`.
@@ -231,9 +232,9 @@ the resident WebSocket server removes.
 
 Parakeet notes:
 
-- It **auto-detects 25 European languages** (English included). The **Language** and **Translate to
-  English** settings are whisper-only; Parakeet does not support forced language or local
-  translation.
+- Parakeet **auto-detects 25 European languages**, including English, so the **Language** picker
+  is hidden. **Translate to English** still applies to cloud AI transcription, but Parakeet keeps
+  the spoken language.
 - Custom vocabulary works as hotwords for the **parakeet** CLI backend (`modified_beam_search` +
   `bpe.vocab`, from `vocabWords()`). `parakeet-server` has no per-request hotword field, so the
   server's vocabulary is whatever it was started with.
@@ -245,10 +246,9 @@ Parakeet notes:
 
 #### parakeet-server (fastest)
 
-`sherpa-onnx-offline-websocket-server` speaks WebSocket only. Whisperer ships a stdlib-only Python 3
-client at `scripts/sherpa-ws-client.py`; the `parakeet-server` backend uses `python3` to send the
-recording and parse the transcript. Start the server with your downloaded model (for example as a
-systemd user service):
+ `parakeet-server` connects to an existing `sherpa-onnx-offline-websocket-server`. Whisperer ships
+ only the Python 3 client; it does not install, start, or manage the server. To run your own
+ separate server, use your downloaded model (for example in a systemd user service):
 
 ```ini
 # ~/.config/systemd/user/parakeet-server.service
@@ -279,9 +279,9 @@ systemctl --user daemon-reload && systemctl --user enable --now parakeet-server
 
 `--num-threads` controls inference parallelism (8 is a good default on this 8-core/16-thread CPU;
 with 8 threads a full dictation measured ~0.3 s here, versus ~0.4 s with 2 threads);
-`--num-work-threads` is the server's request worker pool. In **Settings → Transcription**, enter
-the address in **Parakeet server URL** (default `ws://127.0.0.1:6006`), then click **Scan again**
-and pick **parakeet-server** under **Local backend**. Keep the connection local: `ws://` carries
+`--num-work-threads` is the server's request worker pool. In **Settings → Advanced**, enter the
+address in **Parakeet server URL** (default `ws://127.0.0.1:6006`), then click **Scan again**.
+Return to **Recording & local transcription → Local backend** and pick **parakeet-server**. Keep the connection local: `ws://` carries
 microphone audio unencrypted. To change the server's model, update the service's model paths
 and restart it.
 
@@ -332,9 +332,9 @@ WantedBy=default.target
 systemctl --user daemon-reload && systemctl --user enable --now whisper-server
 ```
 
-Then pick **whisper-server** under **Settings → Transcription → Local backend** (it appears once the
-server answers its health probe — hit the rescan button after starting it) and set the **Server
-URL** if you changed the port. The model stays resident while the server runs (~600 MB for `small`).
+If you changed the port, set **Whisper server URL** in **Settings → Advanced**. Click
+**Scan again** there after starting the server, then pick **whisper-server** in
+**Recording & local transcription → Local backend**. The model stays resident while the server runs (~600 MB for `small`).
 
 **Switching models**: click a downloaded model in the settings model manager — it's hot-swapped into
 the running server (`POST /load`, a second or two). Whisperer does not edit your systemd service.
@@ -431,15 +431,15 @@ Mod+Shift+A { spawn "dms" "ipc" "call" "whisperer" "toggleAi"; }
   output to English: locally via whisper's translate task (`-tr`), and in AI mode the model is
   instructed to translate instead of preserving the spoken language. Parakeet auto-detects 25
   European languages and does not support local translation or a forced language.
-- **Backend tuning**: under the local-backend picker, a **CPU threads** slider (drives
+- **Backend tuning**: under **Settings → Advanced → Performance**, a **CPU threads** slider (drives
   whisper.cpp `-t`, faster-whisper `--threads`, and Parakeet `--num-threads`, with its maximum
   capped to the machine's thread count) and, for whisper.cpp, a **Use GPU (Vulkan/CUDA)** toggle.
   The toggle only appears when the detected `whisper-cli` was actually built with a GPU backend,
   and is off by default (it adds `--no-gpu`) — integrated GPUs are frequently slower than the CPU,
   so benchmark before enabling. Neither applies to whisper-server or parakeet-server, whose
-  threads/GPU are fixed by their own startup flags; each gets a **Server URL** field instead, and
-  whisper-server model clicks hot-swap the running server (Parakeet's model is loaded at server
-  startup, so restart it after changing the selection).
+  threads/GPU are fixed by their own startup flags. Set their URLs under
+  **Advanced → Existing server connections**. Selecting a model hot-swaps Whisper's running
+  server. To change the Parakeet server's model, update its startup configuration and restart it.
 - **Voice snippets**: define trigger phrase → full text pairs. The expansion is typed when the
   *entire* dictation matches a trigger (ignoring case/punctuation, in both local and AI mode) —
   triggers inside longer sentences are left alone. `\n` in the expansion becomes a real line break.
