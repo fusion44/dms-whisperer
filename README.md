@@ -127,10 +127,10 @@ an API key (local transcription is just its fallback) — if you only use AI mod
 | **faster-whisper** | `whisper-ctranslate2` | Whisperer's model manager | Fastest whisper on CPU (CTranslate2 int8) |
 | **whisper-server** | `whisper-server` (running) | Whisperer's model manager (shared with whisper.cpp) | Lowest whisper latency — the model stays loaded between dictations |
 | **parakeet** | `sherpa-onnx-offline` | Whisperer's model manager (Parakeet TDT v3 int8) | Fast, accurate CPU dictation; 25 European languages auto-detected |
-| **parakeet-server** | `sherpa-onnx-offline-websocket-server` (running) | Whisperer's model manager | Lowest Parakeet latency — model stays resident; needs python3 |
+| **parakeet-server** | `sherpa-onnx-offline-websocket-server` (running) | Configured on the server | Lowest Parakeet latency — model stays resident; needs python3 |
 
-whisper.cpp is the default. Every backend has an in-settings model manager (download, cached
-indicator, delete); whisper.cpp and whisper-server share the same `ggml-*.bin` files, faster-whisper
+whisper.cpp is the default. The CLI backends have in-settings model managers (download, cached
+indicator, delete). whisper.cpp and whisper-server share the same `ggml-*.bin` files, faster-whisper
 stores model directories under `~/.local/share/whisperer/faster-whisper`, and Parakeet unpacks its
 model directories under `~/.local/share/whisperer/parakeet`. A model must be downloaded before you can
 select it — no backend fetches models implicitly. For whisper-server, clicking a
@@ -247,8 +247,9 @@ Parakeet notes:
 #### parakeet-server (fastest)
 
  `parakeet-server` connects to an existing `sherpa-onnx-offline-websocket-server`. Whisperer ships
- only the Python 3 client; it does not install, start, or manage the server. To run your own
- separate server, use your downloaded model (for example in a systemd user service):
+ only the Python 3 client; it does not install, start, or manage the server. Local Parakeet model
+ controls are hidden in server mode. If you run your own server, put the model on the server host and
+ point its startup command at those files (for example in a systemd user service):
 
 ```ini
 # ~/.config/systemd/user/parakeet-server.service

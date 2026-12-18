@@ -805,9 +805,7 @@ PluginSettings {
 
         StyledText {
             width: parent.width
-            text: settingsRoot.currentBackend === "parakeet-server"
-                  ? "Download a model, then click it to make it active. The running server loads its model at startup — restart it after changing the selection. Parakeet detects languages automatically and does not translate."
-                  : "Download a model, then click it to make it active. Stored under ~/.local/share/whisperer/parakeet. Parakeet detects 25 European languages automatically; the Language and Translate settings are whisper-only, and custom vocabulary is applied as hotwords."
+            text: "Download a model, then click it to make it active. Stored under ~/.local/share/whisperer/parakeet. Custom vocabulary is applied as hotwords."
             font.pixelSize: Theme.fontSizeSmall
             color: Theme.surfaceVariantText
             wrapMode: Text.WordWrap
@@ -2136,7 +2134,15 @@ PluginSettings {
 
         ParakeetModels {
             visible: settingsRoot.currentBackend === "parakeet"
-                     || settingsRoot.currentBackend === "parakeet-server"
+        }
+
+        StyledText {
+            visible: settingsRoot.currentBackend === "parakeet-server"
+            width: parent.width
+            text: "The server manages its own model. Local Parakeet downloads are only for the Parakeet CLI."
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.surfaceVariantText
+            wrapMode: Text.WordWrap
         }
     }
 
