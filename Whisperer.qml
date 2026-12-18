@@ -18,6 +18,7 @@ PluginComponent {
     readonly property string home: Quickshell.env("HOME")
     // mktemp creates a private directory per take under the user's runtime dir.
     property string sessionDir: ""
+    property string sessionBackend: ""
     property int startGeneration: 0
     property bool shuttingDown: false
     readonly property string recordingPath: sessionDir + "/recording.wav"
@@ -75,6 +76,7 @@ PluginComponent {
     readonly property string parakeetModelsDir: home + "/.local/share/whisperer/parakeet"
     readonly property string parakeetModelDir: parakeetModelsDir + "/" + parakeetModel
     property string parakeetServerUrl: "ws://127.0.0.1:6006"
+    property bool parakeetServerFallback: false
     property bool parakeetRemoveHesitations: false
     property bool parakeetFormatEnglishNumbers: false
     readonly property string parakeetClientScript: decodeURIComponent(
@@ -137,11 +139,15 @@ PluginComponent {
     // ctModel; Parakeet by parakeetModel; whisper.cpp and whisper-server both
     // derive it from modelPath (selecting a model in settings hot-swaps the
     // server to that file).
-    readonly property string modelName: backend === "faster-whisper"
-        ? ctModel
-        : (backend === "parakeet" || backend === "parakeet-server")
-          ? parakeetModel
-          : modelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
+    readonly property string modelName: modelNameFor(backend)
+
+    function modelNameFor(engine) {
+        if (engine === "faster-whisper")
+            return ctModel
+        if (engine === "parakeet" || engine === "parakeet-server")
+            return parakeetModel
+        return modelPath.split("/").pop().replace("ggml-", "").replace(".bin", "")
+    }
 
     // Whisper pre-flight: a local transcription needs both the whisper-cli
     // binary (executable) and the model file (readable). These are probed on
@@ -189,7 +195,7 @@ PluginComponent {
         if (backend === "parakeet")
             return parakeetBinReady && parakeetModelReady
         if (backend === "parakeet-server")
-            return parakeetServerReady
+            return parakeetServerReady || (parakeetServerFallback && whisperBinReady && modelFileReady)
         // whisper.cpp needs both the binary and the model file
         return whisperBinReady && modelFileReady
     }
@@ -213,7 +219,8 @@ PluginComponent {
             return "Parakeet model not downloaded — download \"" + parakeetModel + "\" in settings"
         }
         if (backend === "parakeet-server")
-            return "parakeet-server not reachable at " + parakeetServerUrl + " — start it (see README)"
+            return "parakeet-server not reachable at " + parakeetServerUrl
+                + (parakeetServerFallback ? " and the Whisper.cpp fallback is unavailable" : " — start it (see README)")
         if (!whisperBinReady && !modelFileReady)
             return "whisper-cli and model not found — check paths in settings"
         if (!whisperBinReady)
@@ -346,6 +353,7 @@ PluginComponent {
         serverUrl = PluginService.loadPluginData(whispererId, "serverUrl", "http://127.0.0.1:8910")
         parakeetModel = PluginService.loadPluginData(whispererId, "parakeetModel", "parakeet-tdt-0.6b-v3")
         parakeetServerUrl = PluginService.loadPluginData(whispererId, "parakeetServerUrl", "ws://127.0.0.1:6006")
+        parakeetServerFallback = PluginService.loadPluginData(whispererId, "parakeetServerFallback", false)
         parakeetRemoveHesitations = PluginService.loadPluginData(whispererId, "parakeetRemoveHesitations", false)
         parakeetFormatEnglishNumbers = PluginService.loadPluginData(whispererId, "parakeetFormatEnglishNumbers", false)
         language = PluginService.loadPluginData(whispererId, "language", "en")
@@ -609,13 +617,27 @@ PluginComponent {
     function cleanupSession() {
         const dir = sessionDir
         sessionDir = ""
+        sessionBackend = ""
         removeSessionDirectory(dir)
     }
 
-    // Probe only the chosen backend before opening the microphone. This is
-    // asynchronous so IPC starts work even if cached UI readiness is stale.
-    function checkRecordingReady(callback) {
-        const selectedBackend = backend
+    // Probe fresh on every local take. Resolve the engine for this recording
+    // without modifying the saved preference or relying on UI readiness.
+    function resolveLocalBackend(callback) {
+        const preferred = backend
+        const allowFallback = preferred === "parakeet-server" && parakeetServerFallback
+        probeBackend(preferred, ready => {
+            if (ready)
+                callback(preferred)
+            else if (allowFallback)
+                root.probeBackend("whisper.cpp", localReady => callback(localReady ? "whisper.cpp" : ""))
+            else
+                callback("")
+        })
+    }
+
+    function probeBackend(selectedBackend, callback) {
+        const generation = startGeneration
         let command
         if (selectedBackend === "whisper-server") {
             command = ["curl", "-sf", "--max-time", "2", "-o", "/dev/null", serverUrl + "/health"]
@@ -637,7 +659,7 @@ PluginComponent {
         }
         Proc.runCommand(null, command,
                         (out, code) => {
-                            if (!root || root.shuttingDown)
+                            if (!root || root.shuttingDown || generation !== root.startGeneration)
                                 return
                             if (code === 0 && selectedBackend === "whisper.cpp")
                                 root.whisperBin = out.trim()
@@ -696,12 +718,14 @@ PluginComponent {
         aiSession = aiEdit === true
         sttState = "preparing"
         errorResetTimer.stop()
-        const prepare = ready => {
+        const prepare = engine => {
             if (!root || root.shuttingDown || generation !== root.startGeneration)
                 return
-            if (!ready) {
+            if (!engine) {
                 root.checkPreflight()
-                root.fail("Selected transcription backend is unavailable. Check its binary, model or server in settings.")
+                root.fail(root.backend === "parakeet-server" && root.parakeetServerFallback
+                          ? "Parakeet server and Whisper.cpp fallback are unavailable. Check the server URL, Whisper binary and model."
+                          : "Selected transcription backend is unavailable. Check its binary, model or server in settings.")
                 return
             }
             Proc.runCommand(null,
@@ -721,13 +745,14 @@ PluginComponent {
                                     return
                                 }
                                 root.sessionDir = dir
+                                root.sessionBackend = engine
                                 root.beginRecording()
                             })
         }
         if (aiSession && activeAiKey.trim().length > 0)
-            prepare(true)
+            prepare(backend)
         else
-            checkRecordingReady(prepare)
+            resolveLocalBackend(prepare)
     }
 
     function beginRecording() {
@@ -912,11 +937,11 @@ PluginComponent {
         aiErrorText = ""
         sttState = "transcribing"
         const generation = startGeneration
-        checkRecordingReady(ready => {
+        resolveLocalBackend(engine => {
             if (!root || root.shuttingDown || generation !== root.startGeneration || root.sttState !== "transcribing")
                 return
-            if (ready)
-                root.startLocalTranscription()
+            if (engine)
+                root.startLocalTranscription(engine)
             else
                 root.fail("Local transcription backend is unavailable. Check settings.")
         })
@@ -1066,9 +1091,11 @@ PluginComponent {
             return "Recording · " + formatElapsed() + (aiSession ? " · AI" : "")
         case "stopping":
             return "Stopping…"
-        case "transcribing":
-            return (translateToEnglish && backend !== "parakeet" && backend !== "parakeet-server"
-                    ? "Translating (" : "Transcribing (") + modelName + ")…"
+        case "transcribing": {
+            const engine = sessionBackend || backend
+            const translating = translateToEnglish && engine !== "parakeet" && engine !== "parakeet-server"
+            return (translating ? "Translating (" : "Transcribing (") + modelNameFor(engine) + ")…"
+        }
         case "polishing":
             return "Transcribing with AI (" + activeAiModelShort + ")…"
         case "aiError":
@@ -1164,12 +1191,13 @@ PluginComponent {
             else if (root.sttState === "polishing")
                 aiTranscriber.running = true
             else
-                root.startLocalTranscription()
+                root.startLocalTranscription(root.sessionBackend)
         }
     }
 
-    function startLocalTranscription() {
-        transcriber.launchedBackend = backend
+    function startLocalTranscription(engine) {
+        sessionBackend = engine
+        transcriber.launchedBackend = engine
         transcriber.running = true
     }
 
@@ -1202,15 +1230,29 @@ PluginComponent {
     }
 
     function finishLocalTranscription(launchedBackend, exitCode, out, err) {
-        if (exitCode !== 0) {
-            fail(launchedBackend + " failed (code " + exitCode + "): " + err.trim().split("\n").pop())
+        const transcript = exitCode === 0 ? parseLocalOutput(out, launchedBackend) : null
+        if (transcript !== null) {
+            handleTranscript(transcript, launchedBackend)
             return
         }
-        const transcript = parseLocalOutput(out, launchedBackend)
-        if (transcript === null)
-            fail(launchedBackend + " returned an invalid transcript")
-        else
-            handleTranscript(transcript, launchedBackend)
+        const reason = exitCode === 0 ? launchedBackend + " returned an invalid transcript"
+            : launchedBackend + " failed (code " + exitCode + "): " + err.trim().split("\n").pop()
+        if (launchedBackend !== "parakeet-server" || !parakeetServerFallback) {
+            fail(reason)
+            return
+        }
+
+        // Reuse the WAV that already passed the silence gate. A Whisper.cpp
+        // failure is terminal: only a failed server attempt may retry.
+        const dir = sessionDir
+        probeBackend("whisper.cpp", ready => {
+            if (root.sessionDir !== dir || root.sttState !== "transcribing")
+                return
+            if (ready)
+                root.startLocalTranscription("whisper.cpp")
+            else
+                root.fail(reason + " — Whisper.cpp fallback is unavailable")
+        })
     }
 
     // whisper.cpp prints the transcript straight to stdout, which the
@@ -1326,7 +1368,9 @@ PluginComponent {
     // the inference; the bundled stdlib-only client sends the WAV and prints
     // the same {"text": ...} JSON shape as the CLI.
     function parakeetServerCommand() {
-        return ["python3", parakeetClientScript, parakeetServerUrl, recordingPath]
+        const command = ["python3", parakeetClientScript, parakeetServerUrl, recordingPath]
+        // A sleeping or disconnected host may leave a TCP connection hanging.
+        return parakeetServerFallback ? ["timeout", "--kill-after=2s", "60s"].concat(command) : command
     }
 
     // whisper output is plain text; sherpa-onnx (CLI and helper client) emits a

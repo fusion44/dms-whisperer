@@ -2453,6 +2453,12 @@ PluginSettings {
             defaultValue: "ws://127.0.0.1:6006"
         }
 
+        ToggleSetting {
+            settingKey: "parakeetServerFallback"
+            label: "Fall back to Whisper.cpp"
+            description: "Use Whisper.cpp if parakeet-server is unreachable or fails during transcription. Set up Whisper.cpp and select a downloaded model in Recording & local transcription first."
+            defaultValue: false
+        }
     }
 
     Card {

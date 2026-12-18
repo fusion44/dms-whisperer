@@ -17,12 +17,14 @@ vm.runInContext(readFileSync(new URL('../scripts/parakeet.js', import.meta.url),
 function harness() {
     const pending = [], detached = [];
     const context = vm.createContext({
-        console, sessionDir: '', startGeneration: 0, shuttingDown: false,
+        console, sessionDir: '', sessionBackend: '', startGeneration: 0, shuttingDown: false,
+        translateToEnglish: false, whisperUseGpu: false,
         instanceId: 'test', backend: 'whisper.cpp', whisperBin: '/missing/bin',
         modelPath: '/model.bin', fwModelsDir: '/models', ctModel: 'base.en',
         Parakeet,
+        parakeetModel: 'parakeet-tdt-0.6b-v3',
         parakeetModelDir: '/parakeet-models/parakeet-tdt-0.6b-v3',
-        parakeetServerUrl: 'ws://127.0.0.1:6006',
+        parakeetServerUrl: 'ws://127.0.0.1:6006', parakeetServerFallback: false,
         parakeetRemoveHesitations: false, parakeetFormatEnglishNumbers: false,
         parakeetClientScript: '/plugin/scripts/sherpa-ws-client.py',
         recordingPath: '/runtime/recording.wav',
@@ -36,12 +38,12 @@ function harness() {
         Quickshell: { execDetached(command) { detached.push(command); } },
     });
     context.root = context;
-    for (const name of ['levelMonitorCommand', 'cleanupSession', 'removeSessionDirectory', 'checkRecordingReady',
+    for (const name of ['levelMonitorCommand', 'cleanupSession', 'removeSessionDirectory', 'resolveLocalBackend', 'probeBackend',
         'startRecording', 'cancelRecording', 'finishCancel', 'deliver', 'noSpeech',
         'fail', 'enterAiError', 'cancelAiError', 'fallbackToLocal', 'checkPreflight', 'fasterWhisperCommand',
         'startLocalTranscription', 'finishLocalTranscription', 'handleTranscript', 'matchSnippet', 'normalizePhrase',
         'hasSpeechChars', 'isSpeechChar', 'parakeetCommand', 'parakeetServerCommand', 'parseLocalOutput',
-        'duckMedia', 'restoreMedia', 'ensureAecModule', 'stateLabel']) {
+        'duckMedia', 'restoreMedia', 'ensureAecModule', 'stateLabel', 'modelNameFor', 'whisperCppCommand']) {
         const match = source.match(new RegExp(`^    function ${name}\\([^]*?^    }`, 'm'));
         assert.ok(match, `missing QML function ${name}`);
         vm.runInContext(match[0], context);
@@ -202,7 +204,7 @@ test('switching backends in flight does not change transcript parsing or failure
     ]) {
         const { context: c } = harness();
         c.backend = launched;
-        c.startLocalTranscription();
+        c.startLocalTranscription(launched);
         c.backend = next;
         c.finishLocalTranscription(c.transcriber.launchedBackend, 0, out, '');
         assert.equal(c.doneText, expected);
@@ -276,12 +278,12 @@ test('English formatting handles grouped cardinals and fractional zeros without 
 
 test('Parakeet shows transcribing even when translation is enabled for AI', () => {
     const { context: c } = harness();
-    Object.assign(c, { sttState: 'transcribing', translateToEnglish: true, modelName: 'model' });
+    Object.assign(c, { sttState: 'transcribing', translateToEnglish: true });
     for (const backend of ['parakeet', 'parakeet-server']) {
         c.backend = backend;
-        assert.equal(c.stateLabel(), 'Transcribing (model)…');
+        assert.equal(c.stateLabel(), 'Transcribing (parakeet-tdt-0.6b-v3)…');
     }
-    c.backend = 'whisper.cpp';
+    c.sessionBackend = 'whisper.cpp';
     assert.equal(c.stateLabel(), 'Translating (model)…');
 });
 
@@ -335,6 +337,11 @@ test('parakeet-server command invokes the bundled client with URL and WAV', () =
     assert.deepEqual(Array.from(c.parakeetServerCommand()), [
         'python3', '/plugin/scripts/sherpa-ws-client.py', 'ws://127.0.0.1:6006', '/runtime/rec.wav',
     ]);
+    c.parakeetServerFallback = true;
+    const command = c.parakeetServerCommand();
+    assert.deepEqual(Array.from(command.slice(0, 3)), ['timeout', '--kill-after=2s', '60s']);
+    const result = run([command[0], command[1], '0.1s', 'sleep', '2']);
+    assert.equal(result.status, 124, result.stderr);
 });
 
 test('Parakeet CLI preflight and recording both require bpe.vocab', () => {
@@ -351,7 +358,7 @@ test('Parakeet CLI preflight and recording both require bpe.vocab', () => {
 
         c.checkPreflight();
         const preflight = pending.find(p => p.id.startsWith('whisperer.preflight.pkmodel.'));
-        c.checkRecordingReady(ready => { c.ready = ready; });
+        c.probeBackend(c.backend, ready => { c.ready = ready; });
         const recording = pending.at(-1);
         const env = { PATH: `${runtime}:${process.env.PATH}` };
         for (const present of [false, true]) {
@@ -371,7 +378,7 @@ test('Parakeet server readiness probes the configured WebSocket endpoint', () =>
     const { context: c, pending } = harness();
     c.backend = 'parakeet-server';
     c.parakeetServerUrl = 'ws://127.0.0.1:6007';
-    c.checkRecordingReady(ok => { c.ready = ok; });
+    c.probeBackend(c.backend, ok => { c.ready = ok; });
     const { command, callback } = pending.shift();
     assert.deepEqual(Array.from(command), [
         'python3', '/plugin/scripts/sherpa-ws-client.py', '--probe', 'ws://127.0.0.1:6007',
@@ -380,6 +387,137 @@ test('Parakeet server readiness probes the configured WebSocket endpoint', () =>
     assert.equal(c.ready, false);
     callback('', 0);
     assert.equal(c.ready, true);
+});
+
+test('offline Parakeet uses the local model for one take and tries the server again on the next', () => {
+    const { context: c, pending } = harness();
+    Object.assign(c, { backend: 'parakeet-server', parakeetServerFallback: true,
+        duckMarkerPath: '/runtime/whisperer.take/ducked' });
+
+    for (const online of [false, true]) {
+        c.startRecording(false);
+        const probe = pending.shift();
+        assert.equal(probe.command[0], 'python3');
+        probe.callback('', online ? 0 : 1);
+        if (!online) {
+            assert.equal(c.sttState, 'preparing');
+            const local = pending.shift();
+            assert.equal(local.command.at(-1), c.modelPath);
+            local.callback('/found/whisper-cli\n', 0);
+        }
+        pending.shift().callback('/runtime/whisperer.take\n', 0);
+        assert.equal(c.sttState, 'recording');
+        assert.equal(c.sessionBackend, online ? 'parakeet-server' : 'whisper.cpp');
+        assert.equal(c.backend, 'parakeet-server');
+        assert.equal(pending.length, 0);
+        c.cancelRecording();
+    }
+});
+
+test('server fallback never opens the mic if disabled or the Whisper.cpp model is missing', () => {
+    for (const enabled of [false, true]) {
+        const { context: c, pending } = harness();
+        Object.assign(c, { backend: 'parakeet-server', parakeetServerFallback: enabled, checkPreflight() {} });
+        c.startRecording(false);
+        pending.shift().callback('', 1);
+        if (enabled)
+            pending.shift().callback('', 1);
+        assert.equal(c.sttState, 'error');
+        assert.equal(c.sessionDir, '');
+        assert.equal(c.recorder.running, false);
+        assert.equal(pending.length, 0);
+    }
+});
+
+test('late server or Whisper.cpp probe cannot restart cancelled preparation', () => {
+    for (const waitingOnFallback of [false, true]) {
+        const { context: c, pending } = harness();
+        Object.assign(c, { backend: 'parakeet-server', parakeetServerFallback: true });
+        c.startRecording(false);
+        if (waitingOnFallback)
+            pending.shift().callback('', 1);
+        c.cancelRecording();
+        pending.shift().callback('/stale/whisper-cli\n', waitingOnFallback ? 0 : 1);
+        assert.equal(pending.length, 0);
+        assert.equal(c.sttState, 'idle');
+        assert.equal(c.sessionDir, '');
+        assert.equal(c.whisperBin, '/missing/bin');
+    }
+});
+
+test('a disconnect, timeout, or malformed server response retries the original WAV once', () => {
+    const runtime = mkdtempSync(join(tmpdir(), 'whisperer-pk-fallback-'));
+    try {
+        const wav = join(runtime, 'recording.wav');
+        const binary = join(runtime, 'whisper-cli');
+        writeFileSync(wav, 'Original audio fixture.');
+        writeFileSync(binary, '#!/bin/sh\nwhile [ "$#" -gt 1 ]; do\n  if [ "$1" = -f ]; then exec cat "$2"; fi\n  shift\ndone\nexit 2\n', { mode: 0o755 });
+        for (const [status, response, error] of [[1, '', 'connection closed'], [124, '', ''], [0, '{}', '']]) {
+            const { context: c, pending, detached } = harness();
+            const typed = [];
+            Object.assign(c, {
+                backend: 'parakeet-server', parakeetServerFallback: true, sessionDir: runtime,
+                recordingPath: wav, sttState: 'transcribing', vocabPrompt: '',
+                language: 'en', transcribeThreads: 4, pushHistory: text => typed.push(text),
+            });
+            c.startLocalTranscription('parakeet-server');
+            c.transcriber.running = false;
+            c.finishLocalTranscription('parakeet-server', status, response, error);
+            assert.equal(detached.length, 0);
+            assert.deepEqual(typed, []);
+            pending.shift().callback(binary + '\n', 0);
+            assert.equal(c.transcriber.launchedBackend, 'whisper.cpp');
+            assert.equal(c.transcriber.running, true);
+            assert.equal(c.stateLabel(), 'Transcribing (model)…');
+            const result = run(c.whisperCppCommand());
+            assert.equal(result.status, 0, result.stderr);
+            c.finishLocalTranscription('whisper.cpp', result.status, result.stdout, result.stderr);
+            assert.deepEqual(typed, ['Original audio fixture.']);
+            assert.equal(pending.length, 0);
+            assert.equal(detached.at(-1).at(-1), runtime);
+            assert.equal(c.backend, 'parakeet-server');
+        }
+    } finally { rmSync(runtime, { recursive: true, force: true }); }
+});
+
+test('a successful server response, including empty speech, does not try Whisper.cpp', () => {
+    for (const text of ['Remote transcript.', '']) {
+        const { context: c, pending } = harness();
+        Object.assign(c, { backend: 'parakeet-server', parakeetServerFallback: true,
+            sessionDir: '/runtime/whisperer.take', sttState: 'transcribing' });
+        c.finishLocalTranscription('parakeet-server', 0, JSON.stringify({ text }), '');
+        assert.equal(c.doneText, text || 'No speech detected');
+        assert.equal(c.sessionDir, '');
+        assert.equal(pending.length, 0);
+    }
+});
+
+test('a missing or failed Whisper.cpp retry ends the take without further probes', () => {
+    for (const ready of [false, true]) {
+        const { context: c, pending, detached } = harness();
+        Object.assign(c, { backend: 'parakeet-server', sttState: 'transcribing', parakeetServerFallback: true,
+            sessionDir: '/runtime/whisperer.take' });
+        c.finishLocalTranscription('parakeet-server', 1, '', 'connection closed');
+        pending.shift().callback('/found/whisper-cli\n', ready ? 0 : 1);
+        if (ready)
+            c.finishLocalTranscription('whisper.cpp', 1, '', 'invalid model');
+        assert.match(c.doneText, ready ? /whisper\.cpp failed.*invalid model/ : /connection closed.*fallback is unavailable/);
+        assert.equal(c.sttState, 'error');
+        assert.equal(pending.length, 0);
+        assert.equal(detached.at(-1).at(-1), '/runtime/whisperer.take');
+    }
+});
+
+test('AI “Use local” preserves the take and can resolve to Whisper.cpp with the server offline', () => {
+    const { context: c, pending, detached } = harness();
+    Object.assign(c, { backend: 'parakeet-server', parakeetServerFallback: true,
+        sessionDir: '/runtime/whisperer.take', sttState: 'aiError' });
+    c.fallbackToLocal();
+    pending.shift().callback('', 1);
+    pending.shift().callback('/found/whisper-cli\n', 0);
+    assert.equal(c.transcriber.launchedBackend, 'whisper.cpp');
+    assert.equal(c.sessionDir, '/runtime/whisperer.take');
+    assert.equal(detached.length, 0);
 });
 
 test('faster-whisper output stays inside the take and is removed after reading', () => {

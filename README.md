@@ -285,6 +285,12 @@ Return to **Recording & local transcription → Local backend** and pick **parak
 microphone audio unencrypted. To change the server's model, update the service's model paths
 and restart it.
 
+For an intermittently available server, enable **Advanced → Existing server connections →
+Fall back to Whisper.cpp**. Set up `whisper-cli` and download and select a Whisper.cpp model before
+switching to `parakeet-server`. If the server is unreachable, Whisperer uses that model. If the
+server fails or takes over 60 seconds to respond during transcription, Whisperer retries the same
+recording locally. The saved backend stays `parakeet-server` and the next dictation tries it again.
+
 ### whisper-server
 
 Every CLI dictation pays a fixed startup cost — spawning the process and loading the model — before
